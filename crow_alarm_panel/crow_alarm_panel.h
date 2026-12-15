@@ -283,6 +283,7 @@ class CrowAlarmPanel : public Component {
   text_sensor::TextSensor *firmware_version_{nullptr};
   std::string last_hardware_state_;
   std::string last_firmware_state_;
+  std::string last_armed_state_;
   alarm_control_panel::AlarmControlPanel *alarm_control_panel_{nullptr};
   Trigger<uint8_t, std::vector<uint8_t>> *on_message_trigger_{new Trigger<uint8_t, std::vector<uint8_t>>()};
 

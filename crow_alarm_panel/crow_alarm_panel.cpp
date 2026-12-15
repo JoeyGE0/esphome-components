@@ -165,7 +165,7 @@ void CrowAlarmPanel::setup() {
   }
 
   if (this->armed_state_ != nullptr) {
-    this->armed_state_->publish_state("disarmed");
+    this->publish_text_sensor_if_changed_(this->armed_state_, &this->last_armed_state_, "disarmed");
   }
   // Panel ready / mains / battery / versions stay unknown until the panel reports them,
   // so a reboot during an AC fail does not show a false "OK".
@@ -207,7 +207,7 @@ void CrowAlarmPanel::publish_text_sensor_if_changed_(text_sensor::TextSensor *se
 }
 
 CrowAlarmPanelKeypad CrowAlarmPanel::find_keypad_(uint8_t address) {
-  for (CrowAlarmPanelKeypad keypad : this->keypads_) {
+  for (const auto &keypad : this->keypads_) {
     if (keypad.address == address) {
       return keypad;
     }
@@ -229,7 +229,7 @@ void CrowAlarmPanel::update_panel_bus_connected_() {
 }
 
 void CrowAlarmPanel::handle_frame_(uint8_t type, const std::vector<uint8_t> &data) {
-  ESP_LOGD(TAG, "Received data: [%02x.%s]", type, type == KEYPRESS ? "(keypress)" : hex_pretty(data).c_str());
+  ESP_LOGV(TAG, "Received data: [%02x.%s]", type, type == KEYPRESS ? "(keypress)" : hex_pretty(data).c_str());
 
   switch (type) {
     case OUTPUT_STATE:
@@ -237,8 +237,8 @@ void CrowAlarmPanel::handle_frame_(uint8_t type, const std::vector<uint8_t> &dat
         ESP_LOGW(TAG, "Output state too short, discarding");
         break;
       }
-      ESP_LOGD(TAG, "Output state [%s]", hex_pretty(data).c_str());
-      for (CrowAlarmPanelOutput output : this->outputs_) {
+      ESP_LOGV(TAG, "Output state [%s]", hex_pretty(data).c_str());
+      for (const auto &output : this->outputs_) {
         bool on = ((data[0] >> (output.number - 1)) & 0x01);
         if (output.binary_sensor != nullptr) {
           output.binary_sensor->publish_state(on);
@@ -253,9 +253,9 @@ void CrowAlarmPanel::handle_frame_(uint8_t type, const std::vector<uint8_t> &dat
         ESP_LOGW(TAG, "Zone state invalid length, discarding");
         break;
       }
-      ESP_LOGD(TAG, "Zone state received [%s]", hex_pretty(data).c_str());
+      ESP_LOGV(TAG, "Zone state received [%s]", hex_pretty(data).c_str());
       bool clear = true;
-      for (CrowAlarmPanelZone zone : this->zones_) {
+      for (const auto &zone : this->zones_) {
         bool triggered = ((data[1] >> (zone.zone - 1)) & 0x01);
         bool triggered_alarmed = ((data[2] >> (zone.zone - 1)) & 0x01);
         bool bypassed = ((data[3] >> (zone.zone - 1)) & 0x01);
@@ -268,9 +268,9 @@ void CrowAlarmPanel::handle_frame_(uint8_t type, const std::vector<uint8_t> &dat
         }
 
         if (triggered) {
-          ESP_LOGD(TAG, "Zone %d active", zone.zone);
+          ESP_LOGV(TAG, "Zone %d active", zone.zone);
           if (this->armed_state_ != nullptr && this->armed_state_->state != "arming") {
-            this->armed_state_->publish_state("disarmed");  // Assume disarmed if motion detected in this byte
+            this->publish_text_sensor_if_changed_(this->armed_state_, &this->last_armed_state_, "disarmed");  // assume disarmed on motion; send only on change
           }
           if (this->alarm_control_panel_ != nullptr &&
               this->alarm_control_panel_->get_state() != alarm_control_panel::ACP_STATE_ARMING) {
@@ -280,7 +280,7 @@ void CrowAlarmPanel::handle_frame_(uint8_t type, const std::vector<uint8_t> &dat
         }
         if (triggered_alarmed) {
           if (this->armed_state_ != nullptr) {
-            this->armed_state_->publish_state("pending");
+            this->publish_text_sensor_if_changed_(this->armed_state_, &this->last_armed_state_, "pending");
           }
           if (this->alarm_control_panel_ != nullptr) {
             this->alarm_control_panel_->publish_state(alarm_control_panel::ACP_STATE_PENDING);
@@ -290,7 +290,7 @@ void CrowAlarmPanel::handle_frame_(uint8_t type, const std::vector<uint8_t> &dat
         }
       }
       if (clear) {
-        ESP_LOGD(TAG, "All zones clear");
+        ESP_LOGV(TAG, "All zones clear");
       }
       break;
     }
@@ -370,7 +370,7 @@ void CrowAlarmPanel::handle_frame_(uint8_t type, const std::vector<uint8_t> &dat
           }
         }
       }
-      ESP_LOGD(TAG, "Panel info (0x23) [%s]", hex_pretty(data).c_str());
+      ESP_LOGV(TAG, "Panel info (0x23) [%s]", hex_pretty(data).c_str());
       break;
     }
     case KEYPRESS: {
@@ -413,7 +413,7 @@ void CrowAlarmPanel::handle_frame_(uint8_t type, const std::vector<uint8_t> &dat
       }
       CrowAlarmPanelKeypad keypad = this->find_keypad_(data[0]);
       if (data[1] == 00) {
-        ESP_LOGD(TAG, "%s in normal state [%02x.%s]", keypad.name.c_str(), type, hex_pretty(data).c_str());
+        ESP_LOGV(TAG, "%s in normal state [%02x.%s]", keypad.name.c_str(), type, hex_pretty(data).c_str());
       } else if (data[1] == 02) {
         ESP_LOGD(TAG, "%s in installer mode [%02x.%s]", keypad.name.c_str(), type, hex_pretty(data).c_str());
       } else if (data[1] == 03) {
@@ -747,7 +747,7 @@ bool CrowAlarmPanel::is_armed() const {
 }
 void CrowAlarmPanel::publish_armed_state_(const char *text, alarm_control_panel::AlarmControlPanelState acp_state) {
   if (this->armed_state_ != nullptr) {
-    this->armed_state_->publish_state(text);
+    this->publish_text_sensor_if_changed_(this->armed_state_, &this->last_armed_state_, text);
   }
   if (this->alarm_control_panel_ != nullptr) {
     this->alarm_control_panel_->publish_state(acp_state);
