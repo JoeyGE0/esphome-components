@@ -438,31 +438,24 @@ void CrowAlarmPanel::handle_frame_(uint8_t type, const std::vector<uint8_t> &dat
         ESP_LOGW(TAG, "Setting value 2 too short, discarding");
         break;
       }
-      // CrowAlarmPanelKeypad keypad = this->find_keypad_(data[0]);
-      ESP_LOGD(TAG, "Address %d-%d has value %d [%02x.%s]", data[2], data[3], data[1], type,
-               hex_pretty(data).c_str());
-      break;
-    }
-    case SETTING_VALUE3: {
-      if (data.size() < 5) {
-        ESP_LOGW(TAG, "Setting value 3 too short, discarding");
-        break;
+      // Slot byte: event# = slot (0xC8 = #200). Byte 2 = event code. Byte 6 low 5 bits = day of month.
+      {
+        const uint8_t code = data.size() > 2 ? data[2] : 0;
+        const char *name;
+        switch (code) {
+          case 0x6E: name = "AC power failed"; break;
+          case 0x6F: name = "AC power restored"; break;
+          case 0x4E: name = "Battery low"; break;
+          case 0x4F: name = "Battery OK"; break;
+          case 0x2B: name = "Armed by button"; break;
+          case 0x5C: name = "Opened by user"; break;
+          case 0x70: name = "Current-faults screen (byte 4 = fault bits)"; break;
+          default: name = "unknown"; break;
+        }
+        const int day = data.size() > 6 ? (data[6] & 0x1F) : 0;
+        ESP_LOGD(TAG, "Memory event #%d: %s (code 0x%02X, day %d) [%s]", 200 + (int) data[1] - 0xC8, name, code, day,
+                 hex_pretty(data).c_str());
       }
-      // CrowAlarmPanelKeypad keypad = this->find_keypad_(data[0]);
-      ESP_LOGD(TAG, "Address %d-%d has value %d [%02x.%s]", data[3], data[4], (data[1] << 8) | data[2], type,
-               hex_pretty(data).c_str());
-      break;
-    }
-    case MEMORY_EVENT: {
-      if (data.size() < 2) {
-        ESP_LOGW(TAG, "Memory event too short, discarding");
-        break;
-      }
-      // CrowAlarmPanelKeypad keypad = this->find_keypad_(data[0]);
-      // Slot byte: event# = slot (0xC8 = #200). Byte 2 = event code (6E/6F AC fail/restore,
-      // 4E/4F battery low/ok, 2B armed by button, 5C opened by user — partial).
-      ESP_LOGD(TAG, "Memory event slot 0x%02X code 0x%02X [%s]", data[1], data.size() > 2 ? data[2] : 0,
-               hex_pretty(data).c_str());
       break;
     }
     default:
