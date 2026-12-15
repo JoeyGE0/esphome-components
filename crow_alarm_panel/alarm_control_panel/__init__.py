@@ -8,6 +8,7 @@ DEPENDENCIES = ["crow_alarm_panel"]
 
 CONF_REQUIRE_CODE_TO_ARM = "requires_code_to_arm"
 CONF_REQUIRE_CODE = "requires_code"
+CONF_TRIGGER_OUTPUTS = "trigger_outputs"
 
 CONFIG_SCHEMA = (
     acp.alarm_control_panel_schema(CrowAlarmControlPanel)
@@ -18,6 +19,10 @@ CONFIG_SCHEMA = (
             cv.Optional(CONF_CODE): cv.string,
             cv.Optional(CONF_REQUIRE_CODE_TO_ARM, default=False): cv.boolean,
             cv.Optional(CONF_REQUIRE_CODE, default=True): cv.boolean,
+            # Panel outputs wired to sirens: any of them on while armed = TRIGGERED.
+            cv.Optional(CONF_TRIGGER_OUTPUTS, default=[]): cv.ensure_list(
+                cv.int_range(min=1, max=8)
+            ),
         }
     )
     .extend(cv.COMPONENT_SCHEMA)
@@ -32,6 +37,12 @@ async def to_code(config):
     cg.add(parent.register_alarm_control_panel(var))
     cg.add(var.set_requires_code(config[CONF_REQUIRE_CODE]))
     cg.add(var.set_requires_code_to_arm(config[CONF_REQUIRE_CODE_TO_ARM]))
+
+    mask = 0
+    for out in config[CONF_TRIGGER_OUTPUTS]:
+        mask |= 1 << (out - 1)
+    if mask:
+        cg.add(parent.set_trigger_outputs_mask(mask))
 
     if CONF_CODE in config:
         cg.add(var.set_code(config[CONF_CODE]))

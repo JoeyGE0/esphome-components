@@ -151,6 +151,8 @@ struct CrowAlarmPanelOutput {
   uint8_t number;
 };
 
+class CrowAlarmControlPanel;
+
 class CrowAlarmPanel : public Component {
  public:
   void setup() override;
@@ -233,7 +235,8 @@ class CrowAlarmPanel : public Component {
         .number = output_number,
     });
   }
-  void register_alarm_control_panel(alarm_control_panel::AlarmControlPanel *acp) { this->alarm_control_panel_ = acp; }
+  void register_alarm_control_panel(CrowAlarmControlPanel *acp) { this->alarm_control_panel_ = acp; }
+  void set_trigger_outputs_mask(uint8_t mask) { this->trigger_outputs_mask_ = mask; }
 
   /// Return true when the request was accepted (queued/sent), false when refused.
   bool arm_away();
@@ -284,7 +287,8 @@ class CrowAlarmPanel : public Component {
   std::string last_hardware_state_;
   std::string last_firmware_state_;
   std::string last_armed_state_;
-  alarm_control_panel::AlarmControlPanel *alarm_control_panel_{nullptr};
+  CrowAlarmControlPanel *alarm_control_panel_{nullptr};
+  uint8_t trigger_outputs_mask_{0};
   Trigger<uint8_t, std::vector<uint8_t>> *on_message_trigger_{new Trigger<uint8_t, std::vector<uint8_t>>()};
 
   std::vector<CrowAlarmPanelZone> zones_;
@@ -294,7 +298,18 @@ class CrowAlarmPanel : public Component {
 
 class CrowAlarmControlPanel : public alarm_control_panel::AlarmControlPanel, public Component {
  public:
+  void setup() override;
+  void loop() override;
   void dump_config() override;
+
+  // State reported by the panel. Disarmed/armed states are saved to flash and
+  // restored on boot (like ESPHome's template alarm panel), since the panel only
+  // sends its armed state when it changes.
+  void publish_panel_state(alarm_control_panel::AlarmControlPanelState state);
+  // Siren outputs changed: armed + siren on = TRIGGERED; siren off = back to armed.
+  void set_siren_active(bool active);
+  // HA asked to arm/disarm: show ARMING/DISARMING; revert if the panel never answers.
+  void begin_request(alarm_control_panel::AlarmControlPanelState transitional);
   uint32_t get_supported_features() const override {
     return alarm_control_panel::ACP_FEAT_ARM_AWAY | alarm_control_panel::ACP_FEAT_ARM_HOME;
   }
@@ -313,6 +328,11 @@ class CrowAlarmControlPanel : public alarm_control_panel::AlarmControlPanel, pub
   std::string code_;
   bool requires_code_{true};
   bool requires_code_to_arm_{false};
+  // Last disarmed/armed state the panel confirmed.
+  alarm_control_panel::AlarmControlPanelState stable_state_{alarm_control_panel::ACP_STATE_DISARMED};
+  bool siren_active_{false};
+  bool awaiting_panel_{false};
+  uint32_t request_started_ms_{0};
 };
 
 }  // namespace crow_alarm_panel

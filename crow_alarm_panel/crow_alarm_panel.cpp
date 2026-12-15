@@ -174,9 +174,6 @@ void CrowAlarmPanel::setup() {
     this->panel_bus_connected_published_ = false;
     this->panel_bus_connected_known_ = true;
   }
-  if (this->alarm_control_panel_ != nullptr) {
-    this->alarm_control_panel_->publish_state(alarm_control_panel::ACP_STATE_DISARMED);
-  }
 };
 
 void CrowAlarmPanel::dump_config() {
@@ -247,6 +244,9 @@ void CrowAlarmPanel::handle_frame_(uint8_t type, const std::vector<uint8_t> &dat
           output.the_switch->publish_state(on);
         }
       }
+      if (this->alarm_control_panel_ != nullptr && this->trigger_outputs_mask_ != 0) {
+        this->alarm_control_panel_->set_siren_active((data[0] & this->trigger_outputs_mask_) != 0);
+      }
       break;
     case ZONE_STATE: {
       if (data.size() < 6) {
@@ -269,21 +269,17 @@ void CrowAlarmPanel::handle_frame_(uint8_t type, const std::vector<uint8_t> &dat
 
         if (triggered) {
           ESP_LOGV(TAG, "Zone %d active", zone.zone);
-          if (this->armed_state_ != nullptr && this->armed_state_->state != "arming") {
-            this->publish_text_sensor_if_changed_(this->armed_state_, &this->last_armed_state_, "disarmed");  // assume disarmed on motion; send only on change
-          }
-          if (this->alarm_control_panel_ != nullptr &&
-              this->alarm_control_panel_->get_state() != alarm_control_panel::ACP_STATE_ARMING) {
-            this->alarm_control_panel_->publish_state(alarm_control_panel::ACP_STATE_DISARMED);
-          }
+          // Zone activity says nothing about the arm state (PIRs move while armed Stay),
+          // so the arm state only follows the panel's 0x11 frames.
           clear = false;
         }
-        if (triggered_alarmed) {
+        if (triggered_alarmed && this->is_armed()) {
           if (this->armed_state_ != nullptr) {
             this->publish_text_sensor_if_changed_(this->armed_state_, &this->last_armed_state_, "pending");
           }
-          if (this->alarm_control_panel_ != nullptr) {
-            this->alarm_control_panel_->publish_state(alarm_control_panel::ACP_STATE_PENDING);
+          if (this->alarm_control_panel_ != nullptr &&
+              this->alarm_control_panel_->get_state() != alarm_control_panel::ACP_STATE_TRIGGERED) {
+            this->alarm_control_panel_->publish_panel_state(alarm_control_panel::ACP_STATE_PENDING);
           }
           ESP_LOGD(TAG, "Alarm pending from zone %d", zone.zone);
           clear = false;
@@ -737,11 +733,11 @@ void CrowAlarmPanel::keypress(uint8_t key) {
 }
 
 bool CrowAlarmPanel::is_armed() const {
-  if (this->armed_state_ != nullptr) {
-    return this->armed_state_->state != "disarmed";
-  }
   if (this->alarm_control_panel_ != nullptr) {
     return this->alarm_control_panel_->get_state() != alarm_control_panel::ACP_STATE_DISARMED;
+  }
+  if (this->armed_state_ != nullptr) {
+    return this->armed_state_->state != "disarmed";
   }
   return false;
 }
@@ -750,7 +746,7 @@ void CrowAlarmPanel::publish_armed_state_(const char *text, alarm_control_panel:
     this->publish_text_sensor_if_changed_(this->armed_state_, &this->last_armed_state_, text);
   }
   if (this->alarm_control_panel_ != nullptr) {
-    this->alarm_control_panel_->publish_state(acp_state);
+    this->alarm_control_panel_->publish_panel_state(acp_state);
   }
 }
 
