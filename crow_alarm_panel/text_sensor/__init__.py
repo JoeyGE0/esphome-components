@@ -2,7 +2,8 @@ import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome.components import text_sensor
 from esphome.const import CONF_TYPE
-from .. import CrowAlarmPanel, CONF_CROW_ALARM_PANEL_ID
+
+from .. import CONF_CROW_ALARM_PANEL_ID, CrowAlarmPanel
 
 DEPENDENCIES = ["crow_alarm_panel"]
 

@@ -4,11 +4,9 @@
 namespace esphome {
 namespace crow_alarm_panel {
 
-static const char *TAG = "crow_alarm_panel.switch";
+static const char *const TAG = "crow_alarm_panel.switch";
 
-void CrowAlarmPanelSwitch::dump_config() {
-  LOG_SWITCH("", "Crow Alarm Panel Switch", this);
-}
+void CrowAlarmPanelSwitch::dump_config() { LOG_SWITCH("", "Crow Alarm Panel Switch", this); }
 
 void CrowAlarmPanelOutputSwitch::write_state(bool state) {
   // Not implemented on the bus: keep the real state (from 0x50) instead of faking it.

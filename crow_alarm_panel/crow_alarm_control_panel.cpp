@@ -4,7 +4,7 @@
 namespace esphome {
 namespace crow_alarm_panel {
 
-static const char *TAG_ACP = "crow_alarm_panel.acp";
+static const char *const TAG_ACP = "crow_alarm_panel.acp";
 
 using namespace alarm_control_panel;
 

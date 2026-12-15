@@ -5,19 +5,26 @@
 namespace esphome {
 namespace crow_alarm_panel {
 
-static const char *TAG = "crow_alarm_panel";
+static const char *const TAG = "crow_alarm_panel";
 
 // Name for a key code without revealing digits (digits are user codes).
 static std::string key_name(uint8_t key) {
-  if (key <= 9) return "digit";
+  if (key <= 9)
+    return "digit";
   switch (key) {
-    case 0x10: return "PROGRAM";
-    case 0x11: return "ENTER";
-    case 0x15: return "MEM";
-    case 0x16: return "CONTROL";
-    default: break;
+    case 0x10:
+      return "PROGRAM";
+    case 0x11:
+      return "ENTER";
+    case 0x15:
+      return "MEM";
+    case 0x16:
+      return "CONTROL";
+    default:
+      break;
   }
-  if (key < sizeof(KEYS) / sizeof(KEYS[0])) return KEYS[key];
+  if (key < sizeof(KEYS) / sizeof(KEYS[0]))
+    return KEYS[key];
   char buf[8];
   snprintf(buf, sizeof(buf), "0x%02X", key);
   return buf;
@@ -59,6 +66,29 @@ void CrowAlarmPanelStore::setup(InternalGPIOPin *clock_pin, InternalGPIOPin *dat
   this->num_bits_ = 0;
   this->boundary_buffer_ = 0;
   clock_pin->attach_interrupt(CrowAlarmPanelStore::interrupt, this, gpio::INTERRUPT_FALLING_EDGE);
+}
+
+// Event codes from the panel's event log (0x20). Pairs differ in bit 0 (0 = fault, 1 = restore).
+// Decoded from LCD-annotated MEM scrolls; 0x19/0x1A are seen but not yet identified.
+static const char *memory_event_name(uint8_t code) {
+  switch (code) {
+    case 0x2B:
+      return "Armed by button";
+    case 0x4E:
+      return "Battery low";
+    case 0x4F:
+      return "Battery OK";
+    case 0x5C:
+      return "Opened (disarmed) by user";
+    case 0x6E:
+      return "AC power failed";
+    case 0x6F:
+      return "AC power restored";
+    case 0x70:
+      return "Current-faults screen (byte 4 = fault bits, 0x02 = AC fuse/output fail)";
+    default:
+      return "unknown";
+  }
 }
 
 static std::string binary_indices(uint8_t byte) {
@@ -192,7 +222,7 @@ void CrowAlarmPanel::dump_config() {
 }
 
 void CrowAlarmPanel::publish_text_sensor_if_changed_(text_sensor::TextSensor *sensor, std::string *last_state,
-                                                      const std::string &state) {
+                                                     const std::string &state) {
   if (sensor == nullptr || last_state == nullptr) {
     return;
   }
@@ -378,20 +408,35 @@ void CrowAlarmPanel::handle_frame_(uint8_t type, const std::vector<uint8_t> &dat
       ESP_LOGD(TAG, "Key %s pressed on %s", key_name(data[1]).c_str(), keypad.name.c_str());
       break;
     }
-    case LCD_CONTENT: {
+    case PANEL_CLOCK: {
       if (data.size() < 7) {
-        ESP_LOGW(TAG, "LCD content (0x54) too short, discarding");
+        ESP_LOGW(TAG, "Panel clock (0x54) too short, discarding");
         break;
       }
-      ESP_LOGV(TAG, "LCD 0x54 %s", hex_pretty(data).c_str());
+      ESP_LOGV(TAG, "Panel clock tick: minute counter %u, seconds %u, date %02u-%02u-%02u [%s]", data[2], data[3],
+               data[4], data[5], data[6], hex_pretty(data).c_str());
       break;
     }
     case RESPONSE_TIME:
       if (data.size() < 3) {
-        ESP_LOGW(TAG, "Response time too short, discarding");
+        ESP_LOGW(TAG, "Entry/exit delay setting too short, discarding");
         break;
       }
-      ESP_LOGD(TAG, "Current time setting received [%d]", (data[1] << 8) | data[2]);
+      ESP_LOGD(TAG, "Entry/exit delay setting: %d [%s]", (data[1] << 8) | data[2], hex_pretty(data).c_str());
+      break;
+    case CHIME_STATUS:
+      if (data.size() < 4) {
+        ESP_LOGD(TAG, "Chime status [%s]", hex_pretty(data).c_str());
+        break;
+      }
+      ESP_LOGD(TAG, "Chime %s [%s]", data[3] ? "on" : "off", hex_pretty(data).c_str());
+      break;
+    case MEMORY_DISPLAY:
+      ESP_LOGD(TAG, "Keypad showing event log entry (slot 0x%02X) [%s]", data.size() > 1 ? data[1] : 0,
+               hex_pretty(data).c_str());
+      break;
+    case MEMORY_EXIT:
+      ESP_LOGD(TAG, "Keypad left the event log [%s]", hex_pretty(data).c_str());
       break;
     case KEYPAD_COMMAND: {
       if (data.empty()) {
@@ -399,7 +444,7 @@ void CrowAlarmPanel::handle_frame_(uint8_t type, const std::vector<uint8_t> &dat
         break;
       }
       CrowAlarmPanelKeypad keypad = this->find_keypad_(data[0]);
-      ESP_LOGD(TAG, "%s command [%02x.%s]", keypad.name.c_str(), type, hex_pretty(data).c_str());
+      ESP_LOGD(TAG, "%s beep/buzzer command [%02x.%s]", keypad.name.c_str(), type, hex_pretty(data).c_str());
       break;
     }
     case KEYPAD_STATE: {
@@ -408,17 +453,16 @@ void CrowAlarmPanel::handle_frame_(uint8_t type, const std::vector<uint8_t> &dat
         break;
       }
       CrowAlarmPanelKeypad keypad = this->find_keypad_(data[0]);
-      if (data[1] == 00) {
+      if (data[1] == 0x00) {
         ESP_LOGV(TAG, "%s in normal state [%02x.%s]", keypad.name.c_str(), type, hex_pretty(data).c_str());
-      } else if (data[1] == 02) {
+      } else if (data[1] == 0x02) {
         ESP_LOGD(TAG, "%s in installer mode [%02x.%s]", keypad.name.c_str(), type, hex_pretty(data).c_str());
-      } else if (data[1] == 03) {
+      } else if (data[1] == 0x03) {
         if (data.size() < 3) {
           ESP_LOGW(TAG, "Keypad programming state too short, discarding");
           break;
         }
-        ESP_LOGD(TAG, "%s programming %d [%02x.%s]", keypad.name.c_str(), data[2], type,
-                 hex_pretty(data).c_str());
+        ESP_LOGD(TAG, "%s programming %d [%02x.%s]", keypad.name.c_str(), data[2], type, hex_pretty(data).c_str());
       } else {
         ESP_LOGD(TAG, "%s state unknown [%02x.%s]", keypad.name.c_str(), type, hex_pretty(data).c_str());
       }
@@ -429,8 +473,8 @@ void CrowAlarmPanel::handle_frame_(uint8_t type, const std::vector<uint8_t> &dat
         ESP_LOGW(TAG, "Setting value too short, discarding");
         break;
       }
-      ESP_LOGD(TAG, "Address %d-%d has options: %s [%02x.%s]", data[3], data[4], binary_indices(data[2]).c_str(),
-               type, hex_pretty(data).c_str());
+      ESP_LOGD(TAG, "Address %d-%d has options: %s [%02x.%s]", data[3], data[4], binary_indices(data[2]).c_str(), type,
+               hex_pretty(data).c_str());
       break;
     }
     case SETTING_VALUE2: {
@@ -438,24 +482,30 @@ void CrowAlarmPanel::handle_frame_(uint8_t type, const std::vector<uint8_t> &dat
         ESP_LOGW(TAG, "Setting value 2 too short, discarding");
         break;
       }
-      // Slot byte: event# = slot (0xC8 = #200). Byte 2 = event code. Byte 6 low 5 bits = day of month.
-      {
-        const uint8_t code = data.size() > 2 ? data[2] : 0;
-        const char *name;
-        switch (code) {
-          case 0x6E: name = "AC power failed"; break;
-          case 0x6F: name = "AC power restored"; break;
-          case 0x4E: name = "Battery low"; break;
-          case 0x4F: name = "Battery OK"; break;
-          case 0x2B: name = "Armed by button"; break;
-          case 0x5C: name = "Opened by user"; break;
-          case 0x70: name = "Current-faults screen (byte 4 = fault bits)"; break;
-          default: name = "unknown"; break;
-        }
-        const int day = data.size() > 6 ? (data[6] & 0x1F) : 0;
-        ESP_LOGD(TAG, "Memory event #%d: %s (code 0x%02X, day %d) [%s]", 200 + (int) data[1] - 0xC8, name, code, day,
-                 hex_pretty(data).c_str());
+      ESP_LOGD(TAG, "Address %d-%d has value %d [%02x.%s]", data[2], data[3], data[1], type, hex_pretty(data).c_str());
+      break;
+    }
+    case SETTING_VALUE3: {
+      if (data.size() < 5) {
+        ESP_LOGW(TAG, "Setting value 3 too short, discarding");
+        break;
       }
+      ESP_LOGD(TAG, "Address %d-%d has value %d [%02x.%s]", data[3], data[4], (data[1] << 8) | data[2], type,
+               hex_pretty(data).c_str());
+      break;
+    }
+    case MEMORY_EVENT: {
+      // Event log entry shown while scrolling MEM on the keypad (see keypad-bus-notes.md).
+      // data[1] = slot (event # = 200 + slot - 0xC8, wraps), data[2] = event code,
+      // data[3..7] = timestamp (data[6] low 5 bits = day of month; time of day not decoded).
+      if (data.size() < 3) {
+        ESP_LOGW(TAG, "Memory event too short, discarding");
+        break;
+      }
+      const int event_number = 200 + (int) data[1] - 0xC8;
+      const int day = data.size() > 6 ? (data[6] & 0x1F) : 0;
+      ESP_LOGD(TAG, "Memory event #%d: %s (code 0x%02X, day %d) [%s]", event_number, memory_event_name(data[2]),
+               data[2], day, hex_pretty(data).c_str());
       break;
     }
     default:
@@ -502,14 +552,14 @@ void CrowAlarmPanel::loop() {
       ESP_LOGD(TAG, "Sending queued keypress: %s", key_name(key).c_str());
       this->keypress(key);
       this->last_keypress_sent_ms_ = now_ms;
-      
+
       // Clear disarm flag when ENTER is sent during a disarm operation
       if (key == KEY_ENTER && this->disarm_in_progress_) {
         this->disarm_in_progress_ = false;
         this->arm_in_progress_ = false;  // Also clear arm flag since disarm completes any arm operation
         ESP_LOGD(TAG, "Disarm sequence completed, clearing disarm and arm flags");
       }
-      
+
       // Clear arm flag when ARM or STAY keys are sent during an arm operation
       if ((key == KEY_ARM || key == KEY_STAY) && this->arm_in_progress_) {
         this->arm_in_progress_ = false;
@@ -518,13 +568,13 @@ void CrowAlarmPanel::loop() {
       }
     }
   }
-  
+
   // Timeout protection: Clear disarm flag if it's been too long (30 seconds)
   if (this->disarm_in_progress_ && (millis() - this->disarm_started_ms_ > 30000)) {
     ESP_LOGW(TAG, "Disarm timeout reached, clearing disarm flag");
     this->disarm_in_progress_ = false;
   }
-  
+
   // Timeout protection: Clear arm flag if it's been too long (30 seconds)
   if (this->arm_in_progress_ && (millis() - this->arm_started_ms_ > 30000)) {
     ESP_LOGW(TAG, "Arm timeout reached, clearing arm flag");
@@ -581,11 +631,6 @@ bool CrowAlarmPanel::wait_for_clock_edge_(bool wait_for_state, uint32_t timeout_
  * @brief Send a packet over the Crow alarm panel bus, blocking until complete.
  */
 void CrowAlarmPanel::send_packet_blocking_(const std::vector<uint8_t> &packet) {
-  // No InterruptLock: holding interrupts off for the whole packet (40+ ms, up to
-  // 100 ms+ on timeouts) starves WiFi/the RTOS tick. Bits are ~830 us apart and we
-  // poll the clock, so short interrupts on this core do not disturb the timing.
-  // The RX interrupt keeps running and just hears our own frame.
-
   // Bytes to bits, LSB first. HDLC rule: between the 0x7E flags, after five 1s in a
   // row insert a 0 (the panel removes it again). Flags themselves are sent as-is.
   static const uint16_t MAX_BITS = 256;
@@ -616,6 +661,14 @@ void CrowAlarmPanel::send_packet_blocking_(const std::vector<uint8_t> &packet) {
       }
     }
   }
+
+  // Interrupts stay off while the bits go out. This is deliberate: the original
+  // author's working TX (jallier 42765ed "checkpoint for working code") polls the
+  // clock with interrupts disabled, so no task or ISR can delay us past a clock edge
+  // and the RX interrupt does not decode our own frame. The lock covers only the
+  // bit-banging (bits are prepared above) and every wait is bounded well under the
+  // ESP32 interrupt watchdog (300 ms).
+  InterruptLock lock;
 
   // Wait for a full clock cycle to hopefully synchronize better
   if (!this->wait_for_clock_edge_(true, CrowAlarmPanelStore::TX_START_TIMEOUT_US) ||
@@ -660,7 +713,7 @@ bool CrowAlarmPanel::arm_away() {
     ESP_LOGW(TAG, "Arm operation already in progress, ignoring new arm request");
     return false;
   }
-  
+
   ESP_LOGD(TAG, "Arm away");
   this->arm_in_progress_ = true;
   this->arm_started_ms_ = millis();
@@ -673,7 +726,7 @@ bool CrowAlarmPanel::arm_stay() {
     ESP_LOGW(TAG, "Arm operation already in progress, ignoring new arm request");
     return false;
   }
-  
+
   ESP_LOGD(TAG, "Arm stay");
   this->arm_in_progress_ = true;
   this->arm_started_ms_ = millis();
@@ -691,16 +744,16 @@ bool CrowAlarmPanel::disarm(const std::string &code) {
     return false;
   }
   if (!this->is_armed()) {
-    ESP_LOGW(TAG, "Cannot disarm - alarm is not armed (current state: %s)", 
+    ESP_LOGW(TAG, "Cannot disarm - alarm is not armed (current state: %s)",
              this->armed_state_ ? this->armed_state_->state.c_str() : "unknown");
     return false;
   }
-  
+
   if (this->disarm_in_progress_) {
     ESP_LOGW(TAG, "Disarm already in progress, ignoring new disarm request");
     return false;
   }
-  
+
   ESP_LOGD(TAG, "Disarm with code (queued)");
   this->disarm_in_progress_ = true;
   this->disarm_started_ms_ = millis();

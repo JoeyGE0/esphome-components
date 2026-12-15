@@ -1,7 +1,6 @@
 import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome.components import binary_sensor
-from esphome.core import ID
 from esphome.const import (
     CONF_DEVICE_ID,
     CONF_ID,
@@ -9,10 +8,12 @@ from esphome.const import (
     CONF_OUTPUT,
     CONF_TYPE,
 )
+from esphome.core import ID
+
 from .. import (
+    CONF_CROW_ALARM_PANEL_ID,
     CrowAlarmPanel,
     CrowAlarmPanelZoneBinarySensor,
-    CONF_CROW_ALARM_PANEL_ID,
 )
 
 DEPENDENCIES = ["crow_alarm_panel"]

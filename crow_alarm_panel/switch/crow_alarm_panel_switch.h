@@ -23,6 +23,7 @@ class CrowAlarmPanelOutputSwitch : public CrowAlarmPanelSwitch {
  public:
   void set_output_number(uint8_t output_number) { this->output_number_ = output_number; }
   void dump_config() override;
+
  protected:
   void write_state(bool state) override;
 

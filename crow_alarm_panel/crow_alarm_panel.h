@@ -23,7 +23,8 @@ inline std::string hex_pretty(const std::vector<uint8_t> &data) {
   std::string out;
   out.reserve(data.size() * 3);
   for (size_t i = 0; i < data.size(); i++) {
-    if (i) out += '.';
+    if (i)
+      out += '.';
     out += HEX_CHARS[data[i] >> 4];
     out += HEX_CHARS[data[i] & 0x0F];
   }
@@ -36,41 +37,48 @@ inline std::string hex_pretty(const std::vector<uint8_t> &data) {
 //   byte2: 0xC1=ready, 0xC0=not ready (zone open). C2/C3 flicker with zones.
 // The bus is HDLC-style: 0x7E flags and a 0 bit stuffed after five 1s (removed in the ISR).
 static const uint8_t PANEL_STATUS = 0x10;    // panel status — byte1 AC power, byte2 ready (C1/C0)
-static const uint8_t ARMED_STATE = 0x11;       // armed_away, arming, disarmed, pending
-static const uint8_t ZONE_STATE = 0x12;        // zone triggered / alarmed / bypassed bitmasks
-static const uint8_t KEYPAD_COMMAND = 0x14;  // Beeps etc
-static const uint8_t KEYPAD_STATE = 0x15;      // normal, installer, programming mode
+static const uint8_t ARMED_STATE = 0x11;     // armed_away, arming, disarmed, pending
+static const uint8_t ZONE_STATE = 0x12;      // zone triggered / alarmed / bypassed bitmasks
+static const uint8_t KEYPAD_COMMAND = 0x14;  // panel -> keypad: beep / buzzer command
+static const uint8_t KEYPAD_STATE = 0x15;    // normal, installer, programming mode
 
 static const uint8_t SETTING_VALUE = 0x16;   // for locking LEDs
 static const uint8_t SETTING_VALUE2 = 0x17;  // for flashing LEDs < 255
 static const uint8_t SETTING_VALUE3 = 0x18;  // for flashing LEDs > 255
 
-static const uint8_t RESPONSE_TIME = 0x19;     // entry/exit delay setting (minutes BE16)
-static const uint8_t MEMORY_EVENT = 0x20;      // MEM log broadcast (panel → bus)
-// 0x20 payload (after address): [0]=00, [1]=slot (0xC8 = event #200), [2]=event code
-//   (6E/6F AC fail/restore, 4E/4F battery low/ok, 2B armed by btn, 5C open by user; partial),
-//   [3..7]=timestamp; [6] low 5 bits = day of month, upper bits of [6..7] track month (Mar/Apr/Jun 2026 = 11/12/14; unconfirmed).
-//   Old notes read [6..8] as power flags: that was a bit-stuffing artefact.
+static const uint8_t RESPONSE_TIME = 0x19;  // entry/exit delay setting (minutes BE16)
+static const uint8_t MEMORY_EVENT = 0x20;   // MEM log broadcast (panel → bus)
+// 0x20 payload: [0]=00, [1]=slot (event # = 200 + slot - 0xC8), [2]=event code (see
+//   memory_event_name() in the .cpp), [3..7]=timestamp; [6] low 5 bits = day of month,
+//   upper bits of [6..7] track the month (not fully decoded). Time of day not decoded.
+static const uint8_t CHIME_STATUS = 0x1E;    // chime on/off reply: data[3] 01 = on, 00 = off
+static const uint8_t MEMORY_EXIT = 0xA0;     // keypad left the event log (MEM) display
+static const uint8_t MEMORY_DISPLAY = 0xA9;  // keypad asks for an event log entry: data[1] = slot
 
-static const uint8_t OUTPUT_STATE = 0x50;      // PGM/output relay bitmask
-static const uint8_t LCD_CONTENT = 0x54;       // 0x54 bus payload — log only
+static const uint8_t OUTPUT_STATE = 0x50;  // PGM/output relay bitmask
+// 0x54 panel clock tick, every 15 s: 07.00.MM.SS.DD.MM.YY — data[2] counts minutes,
+//   data[3] = seconds (00/0F/1E/2D), data[4..6] = day, month, year (0C.0C.1A = 12-12-26).
+//   data[0..1] not decoded. Log only.
+static const uint8_t PANEL_CLOCK = 0x54;
 // 0x23 panel info — stable on Elite-S v908.3: 00.03.8C.02.01.00.23.03
 //   bytes 1-2 BE16 → hardware (0x038C=908). PCB sticker reads V908.3; bus reports v908 only.
 //   byte 7 is always 0x03 on valid frames (protocol tail) — may or may not be the ".3" revision.
 //   bytes 3-4 published as firmware v2.1 (field guess, not protocol-confirmed).
-static const uint8_t PANEL_INFO = 0x23;        // hardware/firmware version
-static const uint8_t BOUNDARY = 0x7E;          // frame delimiter between bus packets
-// static const uint8_t KEYPRESS = 0xD1; // This is from upstream, but doesn't get sent by arrowhead panels that I can see
-static const uint8_t KEYPRESS = 0xA1;          // keypad button press (keypad → panel)
-static const uint8_t MEMORY_CLEAR = 0xD2;      // memory log cleared
-static const uint8_t PACKET_COMPLETE_MARKER = 0xFE; // This gets added after the boundary for keypad packets - signaling end of packet?
+static const uint8_t PANEL_INFO = 0x23;  // hardware/firmware version
+static const uint8_t BOUNDARY = 0x7E;    // frame delimiter between bus packets
+// static const uint8_t KEYPRESS = 0xD1; // This is from upstream, but doesn't get sent by arrowhead panels that I can
+// see
+static const uint8_t KEYPRESS = 0xA1;      // keypad button press (keypad → panel)
+static const uint8_t MEMORY_CLEAR = 0xD2;  // memory log cleared
+static const uint8_t PACKET_COMPLETE_MARKER =
+    0xFE;  // This gets added after the boundary for keypad packets - signaling end of packet?
 
 // Keys 0 - 9 are 0-9
 static const uint8_t KEY_MEMORY = 11;
 static const uint8_t KEY_BYPASS = 15;
 static const uint8_t KEY_PROGRAM = 16;
 static const uint8_t KEY_ENTER = 17;
-static const uint8_t KEY_STAY = 0x0E; // Untested
+static const uint8_t KEY_STAY = 0x0E;  // Untested
 static const uint8_t KEY_ARM = 0x0D;
 
 static const uint8_t BUFFER_LENGTH = 20;
@@ -112,9 +120,9 @@ class CrowAlarmPanelStore {
   volatile uint32_t frames_dropped_{0};
 
   volatile bool data{false};
-  volatile uint32_t last_clock_time_{0};    // Track last clock edge
+  volatile uint32_t last_clock_time_{0};         // Track last clock edge
   volatile uint32_t last_transmission_time_{0};  // Track last TX completion
-  uint32_t prev_falling_edge_time_us_{0};   // Track last falling edge for glitch filtering
+  uint32_t prev_falling_edge_time_us_{0};        // Track last falling edge for glitch filtering
 
   volatile bool inside_{false};
 
@@ -126,17 +134,18 @@ class CrowAlarmPanelStore {
   uint8_t ones_{0};  // consecutive 1 bits, for HDLC un-stuffing
 
  public:
-  static const uint32_t BUS_IDLE_TIMEOUT_US = 5000;          // 5ms idle = bus free
+  static const uint32_t BUS_IDLE_TIMEOUT_US = 5000;                // 5ms idle = bus free
   static const uint32_t PANEL_BUS_CONNECTED_TIMEOUT_US = 2000000;  // 2s without clock = disconnected
-  static const uint32_t MIN_TX_INTERVAL_MS = 50;             // Min 50ms between TX
+  static const uint32_t MIN_TX_INTERVAL_MS = 50;                   // Min 50ms between TX
   /**
    * Minimum interval between falling edges to avoid glitches. The clock runs at ~1.2kHz,
    * so we expect ~833μs between edges. Setting this to 700μs filters out most glitches while
    * still allowing normal operation.
    */
   static const uint32_t MIN_FALLING_EDGE_INTERVAL_US = 700;  // Min 700μs between falling edges
-  static const uint32_t TX_START_TIMEOUT_US = 100000;        // 100ms to start TX
-  static const uint32_t TX_BIT_TIMEOUT_US = 10000;           // 10ms between bits
+  static const uint32_t TX_START_TIMEOUT_US =
+      20000;  // 20 ms per sync edge (3 waits stay far below the 300 ms interrupt WDT)
+  static const uint32_t TX_BIT_TIMEOUT_US = 10000;  // 10ms between bits
 };
 
 struct CrowAlarmPanelZone {
@@ -200,10 +209,9 @@ class CrowAlarmPanel : public Component {
 
   void register_armed_state(text_sensor::TextSensor *armed_state_sensor) { this->armed_state_ = armed_state_sensor; }
   void register_panel_ready(binary_sensor::BinarySensor *sensor) { this->panel_ready_ = sensor; }
-  /// Mains fault when 0x10 byte1 bit1 is set (0x02|0x03); clears on byte1 0x00; ignores 0x01 transition.
+  /// Mains fault (ON = AC failed) when 0x10 byte1 bit1 is set (0x02|0x03); clears on 0x00 or 0x01.
   void register_mains_power(binary_sensor::BinarySensor *sensor) { this->mains_power_ = sensor; }
-  /// Battery low when 0x10 byte1 == 0x03; off on 0x00 or 0x02. Field-tested AC fail + batt low only;
-  /// AC OK + batt low not tested (rare).
+  /// Battery low when 0x10 byte1 bit0 is set (0x01|0x03); clears on 0x00 or 0x02.
   void register_battery_state(binary_sensor::BinarySensor *sensor) { this->battery_state_ = sensor; }
   /// ON when clock edges seen within PANEL_BUS_CONNECTED_TIMEOUT_US (panel bus alive / ESP wired).
   void register_panel_bus_connected(binary_sensor::BinarySensor *sensor) { this->panel_bus_connected_ = sensor; }
@@ -255,7 +263,8 @@ class CrowAlarmPanel : public Component {
  protected:
   void handle_frame_(uint8_t type, const std::vector<uint8_t> &data);
   void publish_armed_state_(const char *text, alarm_control_panel::AlarmControlPanelState acp_state);
-  void publish_text_sensor_if_changed_(text_sensor::TextSensor *sensor, std::string *last_state, const std::string &state);
+  void publish_text_sensor_if_changed_(text_sensor::TextSensor *sensor, std::string *last_state,
+                                       const std::string &state);
   void update_panel_bus_connected_();
   CrowAlarmPanelKeypad find_keypad_(uint8_t address);
   bool is_bus_idle_();

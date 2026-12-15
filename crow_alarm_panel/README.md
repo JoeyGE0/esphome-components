@@ -4,7 +4,7 @@ ESPHome custom component for integrating Crow/Arrowhead alarm panels with Home A
 
 ## Features
 
-- **Auto-created diagnostics**: Panel hardware, firmware, ready, mains, battery state, alarm bus connected
+- **Auto-created diagnostics**: Panel hardware, firmware, ready, mains power, battery state, alarm bus connected
 - **Optional YAML**: zones, armed state, ACP, buttons
 - **Full Alarm Control Panel Entity**: Expose a Home Assistant alarm panel while keeping button/switch entities
 - **Keypad Bus Logging**: `on_message` trigger exposes raw bus frames
@@ -54,69 +54,94 @@ external_components:
 
 ```yaml
 crow_alarm_panel:
-  id: alarm
-  clock_pin: 18
-  data_pin: 19
-  address: 0  # Your keypad address
+  id: alarm_panel
+  clock_pin: 32
+  data_pin: 33
+  address: 0               # keypad address the ESP uses when it sends keypresses
 
-  keypads:               # Optional: label other keypads for logging
+  keypads:                 # optional: names for keypads in the logs
     - name: "Main Keypad"
       address: 0
 
-  # Optional: log every bus message
-  on_message:
-    - logger.log:
-        format: "%02x -  %s"
-        args: 
-        - "type"
-        - "esphome::crow_alarm_panel::hex_pretty(data).c_str()"
+  on_message:              # optional: log every bus frame (skips keypresses so codes never reach logs)
+    - if:
+        condition:
+          lambda: "return type != 0xA1;"
+        then:
+          - logger.log:
+              format: "%02x -  %s"
+              args: ["type", "esphome::crow_alarm_panel::hex_pretty(data).c_str()"]
 
-text_sensor:
+alarm_control_panel:
   - platform: crow_alarm_panel
-    type: armed_state
-    name: "Alarm Status"
+    name: "Crow Alarm"
+    code: !secret alarm_code      # only used when requires_code: false
+    requires_code: true           # default: HA must send the code to disarm (the panel checks it)
+    requires_code_to_arm: false
+    trigger_outputs: [1, 2]       # optional: siren outputs; on while armed = TRIGGERED
 
 binary_sensor:
   - platform: crow_alarm_panel
     type: zone
     zone: 1
     name: "Front Door"
+    device_class: door
+    include_bypass_sensor: true   # default true: adds "<name> Bypassed"
 
-  - platform: crow_alarm_panel
-    type: bypass
-    zone: 1
-    name: "Front Door Bypassed"
-
-# Full alarm control panel entity (optional)
-alarm_control_panel:
-  - platform: crow_alarm_panel
-    name: "Crow Alarm"
-    code: !secret alarm_code        # Optional: default disarm code
-    requires_code_to_arm: false     # Optional: set true if your panel needs code to arm
-# Buttons, switches, and sensors from above can still be used alongside the full panel entity.
-
-# Output state (read-only; write not implemented)
-switch:
-  - platform: crow_alarm_panel
+  - platform: crow_alarm_panel    # read-only panel output (siren, PGM)
     type: output
     output: 1
-    name: "Siren (read only)"
+    name: "Siren"
 
-# Buttons for keypad-driven actions
-button:
+text_sensor:
   - platform: crow_alarm_panel
-    type: arm_away
-    name: "Arm Away"
-
-  - platform: crow_alarm_panel
-    type: arm_stay
-    name: "Arm Stay"
-
-  - platform: crow_alarm_panel
-    type: disarm
-    name: "Disarm"
-    code: !secret alarm_code
+    type: armed_state
+    name: "Alarm Status"
 ```
+
+### Alarm panel states
+
+| State | When |
+|-------|------|
+| Disarmed / Armed away | Panel `0x11` frame (`00.00` / `01.00`) |
+| Arming | Panel `0x11` `00.01` (exit delay), or right after an arm request from HA |
+| Disarming | Right after a disarm request from HA |
+| Pending | A zone reports "alarmed" while armed (entry delay) |
+| Triggered | A `trigger_outputs` output is on while armed or pending; back to armed when it stops |
+
+- The last disarmed/armed state is saved to flash and restored on boot (the panel only sends its arm state when it changes).
+- Zone activity never changes the arm state (PIRs move while armed Stay).
+- An arm/disarm request the panel never confirms goes back to the previous state after 20 s.
+- Armed Stay is not decoded yet: the `0x11` payload for Stay is logged as "Armed state unknown".
+
+### One device per zone (sub-devices)
+
+Put a zone on its own Home Assistant device with ESPHome's `devices:`; its Bypassed sensor follows it and is named just "Bypassed".
+
+```yaml
+esphome:
+  devices:
+    - id: dev_hall_pir
+      name: Hall PIR
+      relation: via            # separate sensor reached through this ESP (ESPHome 2026.11+)
+
+binary_sensor:
+  - platform: crow_alarm_panel
+    type: zone
+    zone: 2
+    device_id: dev_hall_pir
+    name: "Motion"
+    device_class: motion
+```
+
+### Auto-created entities
+
+Created without YAML: Panel hardware, Panel firmware, Panel ready, Mains power (problem class: ON = AC failed),
+Battery state (battery class: ON = low), Alarm bus connected. They stay unknown until the panel reports them.
+
+### Buttons (optional)
+
+`type: arm_away`, `arm_stay`, `disarm` (with `code:`) send keypad keypresses. The alarm panel entity does the same, so most setups do not need them.
 
 ## Hardware Setup
 
@@ -137,103 +162,60 @@ Connect your ESP32 to the alarm panel keypad bus:
 
 ## Known Limitations
 
-- Output switches are read-only; `set_output` is not implemented yet.
-- Setting the address as a different value to the keypad causes the keypad to reset. Unsure why at this point.
-- Crow keypad key bytes (`0x14` CHIME, `0x15` MEM, etc.) are outside the built-in `KEYS[]` map — sniffer logs "Unknown key index" for these.
-- Memory browse opcodes (`0xA9`, `0xA0`) and memory event text decode are not implemented — `0x20` logs event # only.
-- Transmission emulates keypad button presses (`0xA1`) only; no direct panel commands.
+- Sending (arm/disarm keypresses) worked on the original author's panel but is untested on the Elite-S here.
+- The ESP shares keypad address 0 with the real keypad; a different address made the keypad reset (cause unknown).
+- Output switches are read-only; `set_output` is not implemented.
+- Armed Stay and the event-log time of day are not decoded.
 
 ## Protocol
 
-This component decodes the proprietary Crow alarm panel serial protocol:
+- Clock-synchronous serial, ~1.2 kHz, data sampled on the clock's falling edge, LSB first.
+- HDLC-style framing: `0x7E` flags, and a `0` bit inserted after five `1` bits inside a frame
+  (removed on receive, added on send).
+- Frame = type byte + payload; the receiver drops the closing flag.
 
-- **Communication Type**: Clock-synchronous serial
-- **Bit Order**: LSB-first transmission
-- **Frame Markers**: 0x7E boundary bytes
-- **Interrupt-Driven**: GPIO interrupt on clock falling edge
-- **Message Types**: Zone state, armed state, keypresses, outputs, time, memory events
+### Message types
 
-### Supported Message Types
+| Type | Meaning | Handling |
+|------|---------|----------|
+| 0x10 | Panel status: byte1 bit1 = AC fail, bit0 = battery low; byte2 `C1` ready / `C0` not ready | Entities |
+| 0x11 | Arm state: `00.01` arming, `01.00` armed away, `00.00` disarmed | Alarm panel |
+| 0x12 | Zones: data[1] triggered, data[2] alarmed, data[3] bypassed (bit = zone) | Zone entities |
+| 0x14 | Beep / buzzer command to a keypad | Log |
+| 0x15 | Keypad state: normal / installer / programming | Log |
+| 0x16–0x18 | Programming values shown on the keypad | Log |
+| 0x19 | Entry/exit delay setting | Log |
+| 0x1E | Chime on/off reply (data[3]) | Log |
+| 0x20 | Event log entry while scrolling MEM (see below) | Log with names |
+| 0x23 | Panel info: hardware (BE16 bytes 1–2, e.g. v908), firmware (bytes 3–4) | Entities |
+| 0x50 | Output bitmask (bit = output) | Output entities |
+| 0x54 | Clock tick every 15 s: `07.00.MM.SS.DD.MM.YY` | Verbose log |
+| 0xA0 | Keypad left the event log | Log |
+| 0xA1 | Keypress (keypad → panel; also what the ESP sends) | Log (key names only, digits masked) |
+| 0xA9 | Keypad asks for an event log entry (data[1] = slot) | Log |
 
-| Type | Description |
-|------|-------------|
-| 0x10 | Panel status — see field notes below |
-| 0x11 | Armed state (armed_away, arming, disarmed, pending) |
-| 0x12 | Zone state (triggered, alarmed, bypassed) |
-| 0x14 | Keypad beep command (panel → keypad) |
-| 0x15 | Keypad state (normal, installer, programming) |
-| 0x20 | Memory event broadcast (event # logged; partial decode — see field notes) |
-| 0x50 | Output state |
-| 0x23 | Panel info — hardware / firmware |
-| 0x54 | `LCD_CONTENT` — log only (verbose raw hex) |
-| 0xA1 | Keypress (keypad → panel; also used for ESP transmit) |
-| 0xD2 | Memory cleared |
+### Event log (`0x20`) codes
 
-### Opcodes seen on bus, not yet handled
+data[1] = slot (event # = 200 + slot − `0xC8`), data[2] = code, data[3..7] = timestamp (data[6] low 5 bits = day of month).
 
-| Type | Description |
-|------|-------------|
-| 0x1E | Chime status reply after CHIME key (`byte 3`: `0x01`=on, `0x00`=off) |
-| 0xA9 | Memory LCD preview before `0x20` during MEM scroll |
-| 0xA0 | Exit memory mode (`a0.00.01`) |
-| 0xFE | End burst after memory timeout |
+| Code | Event |
+|------|-------|
+| `6E` / `6F` | AC power failed / restored |
+| `4E` / `4F` | Battery low / OK |
+| `2B` | Armed by button |
+| `5C` | Opened (disarmed) by user |
+| `70` | Current-faults screen; byte 4 = fault bits (`02` = AC fuse / output fail) |
+| `19`, `1A` | Seen, not identified |
 
-### Field notes — Arrowhead Elite-S (PCB **V908.3**, bus **v908** / fw **v2.1**)
+### Crow keypad key bytes (`0xA1`)
 
-Validated on live bus captures (`keypad-bus-notes.md` in project repo).
-
-#### `0x10` panel status (`00.B1.B2.00.00`)
-
-| Byte 1 | Meaning (live) |
-|--------|----------------|
-| `0x00` | AC mains OK |
-| `0x02` | AC just lost (~first seconds after power cut) |
-| `0x03` | AC fail + battery low (sustained on battery; same byte after AC cut) |
-| `0x01` | Transition when AC restoring |
-
-| Byte 2 | Meaning |
-|--------|---------|
-| `0xC1` | Panel ready |
-| `0xC0` | Not ready (zone open) |
-
-**Power cycle vs MEM log order:** live `02→03` happens first; MEM logs "AC fail" later while still on `03`; "Low battery" MEM entry comes after that (same live `03`); restore is live `01→00` then MEM restore chain.
-
-**Component mapping:** `mains_power` ON when byte1 is `0x02` or `0x03`. `battery_state` when byte1 is `0x03` (battery low). Only field-tested with AC fail + batt low together; AC OK + batt low not tested (rare).
-
-#### `0x23` panel info
-
-Stable payload: `00.03.8C.02.01.00.23.03`
-
-| Bytes | Decode |
-|-------|--------|
-| 1–2 | Hardware **v908** (`0x038C` BE16) |
-| 3–4 | Firmware **v2.1** (best guess) |
-| 6–7 | Frame tail `23.03` (required for valid frame) |
-
-PCB sticker reads **V908.3**. Bus reports **908** only; trailing `0x03` may be revision or protocol marker — unconfirmed.
-
-#### `0x20` memory events (9-byte payload)
-
-| Byte | Partial decode |
-|------|----------------|
-| 1 | Event slot (`0xC8 + event# − 200`) |
-| 2 | Event type: `6E` AC fail, `1A` low batt, `D7`/`19` restore, `97` batt OK, `70` live fault screen, `2B` armed, `5C` open by user |
-| 3–5 | Timestamp chunk (same LCD time → same bytes; not converted to clock yet) |
-| 6–8 | Era flags: `34.84…` on battery, `68.08…` after AC restore |
-
-Historical `0x20` traffic only during MEM browse — not on idle bus.
-
-#### Crow keypad `0xA1` key bytes (Elite-S)
-
-| Button | Bus byte |
-|--------|----------|
+| Button | Byte |
+|--------|------|
 | 0–9 | `0x00`–`0x09` |
+| ARM / STAY | `0x0D` / `0x0E` (unconfirmed on Elite-S) |
 | PROGRAM / ENTER | `0x10` / `0x11` |
-| CHIME | `0x14` |
-| MEM | `0x15` |
-| CONTROL | `0x16` |
-| ARM / STAY | `0x0D` / `0x0E` *(constants in code, field-unconfirmed)* |
-| Unknown | `0x23` / `0x24` *(A/B?)* |
+| CHIME / MEM / CONTROL | `0x14` / `0x15` / `0x16` |
+| Unknown | `0x23` / `0x24` |
 
 ## Development
 

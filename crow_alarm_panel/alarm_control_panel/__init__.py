@@ -1,8 +1,9 @@
 import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome.components import alarm_control_panel as acp
-from esphome.const import CONF_CODE, CONF_ID
-from .. import CrowAlarmPanel, CrowAlarmControlPanel, CONF_CROW_ALARM_PANEL_ID
+from esphome.const import CONF_CODE
+
+from .. import CONF_CROW_ALARM_PANEL_ID, CrowAlarmControlPanel, CrowAlarmPanel
 
 DEPENDENCIES = ["crow_alarm_panel"]
 

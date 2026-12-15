@@ -1,12 +1,9 @@
-from typing import Optional
-
-from esphome import pins, automation
 import esphome.codegen as cg
-import esphome.config_validation as cv
 import esphome.components.binary_sensor as binary_sensor_comp
 import esphome.components.text_sensor as text_sensor_comp
+import esphome.config_validation as cv
+from esphome import automation, pins
 from esphome.components import alarm_control_panel as acp
-from esphome.core import ID
 from esphome.const import (
     CONF_ADDRESS,
     CONF_CLOCK_PIN,
@@ -20,6 +17,7 @@ from esphome.const import (
     ENTITY_CATEGORY_DIAGNOSTIC,
     ENTITY_CATEGORY_NONE,
 )
+from esphome.core import ID
 
 AUTO_LOAD = ["binary_sensor", "text_sensor", "switch", "button", "alarm_control_panel"]
 MULTI_CONF = True
@@ -63,9 +61,11 @@ def _default_entity_name(config, title: str) -> str:
 
 
 async def _register_diagnostic_text_sensor(
-    config, parent_id, suffix: str, title: str, *, icon: Optional[str] = None
+    config, parent_id, suffix: str, title: str, *, icon: str | None = None
 ):
-    sch = text_sensor_comp.text_sensor_schema(entity_category=ENTITY_CATEGORY_DIAGNOSTIC)
+    sch = text_sensor_comp.text_sensor_schema(
+        entity_category=ENTITY_CATEGORY_DIAGNOSTIC
+    )
     child_id = ID(
         f"{parent_id.id}_{suffix}",
         is_declaration=True,
@@ -87,7 +87,7 @@ async def _register_diagnostic_binary_sensor(
     suffix: str,
     title: str,
     *,
-    device_class: Optional[str] = None,
+    device_class: str | None = None,
     entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
 ):
     kwargs = {"entity_category": entity_category}
@@ -142,7 +142,11 @@ async def to_code(config):
     cg.add(var.register_firmware_version(fw))
 
     ready = await _register_diagnostic_binary_sensor(
-        config, pid, "panel_ready_bs", "Panel ready", entity_category=ENTITY_CATEGORY_NONE
+        config,
+        pid,
+        "panel_ready_bs",
+        "Panel ready",
+        entity_category=ENTITY_CATEGORY_NONE,
     )
     cg.add(var.register_panel_ready(ready))
 
@@ -152,7 +156,11 @@ async def to_code(config):
     cg.add(var.register_mains_power(mains))
 
     batt = await _register_diagnostic_binary_sensor(
-        config, pid, "battery_state_bs", "Battery state", device_class=DEVICE_CLASS_BATTERY
+        config,
+        pid,
+        "battery_state_bs",
+        "Battery state",
+        device_class=DEVICE_CLASS_BATTERY,
     )
     cg.add(var.register_battery_state(batt))
 

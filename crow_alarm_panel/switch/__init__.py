@@ -1,8 +1,9 @@
 import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome.components import switch
-from esphome.const import CONF_ID, CONF_TYPE, CONF_OUTPUT
-from .. import crow_alarm_panel_ns, CrowAlarmPanel, CONF_CROW_ALARM_PANEL_ID
+from esphome.const import CONF_OUTPUT, CONF_TYPE
+
+from .. import CONF_CROW_ALARM_PANEL_ID, CrowAlarmPanel, crow_alarm_panel_ns
 
 DEPENDENCIES = ["crow_alarm_panel"]
 
