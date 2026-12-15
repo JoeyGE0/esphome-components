@@ -255,8 +255,31 @@ void CrowAlarmPanel::update_panel_bus_connected_() {
   }
 }
 
+// Repeating frames: a plain-words line at DEBUG when the payload changes, VERBOSE when it repeats.
+// The raw hex stays at the end of each line so undecoded bytes can be studied later.
+#define CROW_LOG_FRAME(changed, ...) \
+  do { \
+    if (changed) { \
+      ESP_LOGD(TAG, __VA_ARGS__); \
+    } else { \
+      ESP_LOGV(TAG, __VA_ARGS__); \
+    } \
+  } while (0)
+
+static std::string bit_list(uint8_t mask) { return mask ? binary_indices(mask) : std::string("none"); }
+
+bool CrowAlarmPanel::frame_changed_(uint8_t type, const std::vector<uint8_t> &data) {
+  auto &last = this->last_frame_[type];
+  if (last == data) {
+    return false;
+  }
+  last = data;
+  return true;
+}
+
 void CrowAlarmPanel::handle_frame_(uint8_t type, const std::vector<uint8_t> &data) {
   ESP_LOGV(TAG, "Received data: [%02x.%s]", type, type == KEYPRESS ? "(keypress)" : hex_pretty(data).c_str());
+  const bool changed = type != KEYPRESS && this->frame_changed_(type, data);
 
   switch (type) {
     case OUTPUT_STATE:
@@ -264,7 +287,7 @@ void CrowAlarmPanel::handle_frame_(uint8_t type, const std::vector<uint8_t> &dat
         ESP_LOGW(TAG, "Output state too short, discarding");
         break;
       }
-      ESP_LOGV(TAG, "Output state [%s]", hex_pretty(data).c_str());
+      CROW_LOG_FRAME(changed, "Outputs on: %s [%s]", bit_list(data[0]).c_str(), hex_pretty(data).c_str());
       for (const auto &output : this->outputs_) {
         bool on = ((data[0] >> (output.number - 1)) & 0x01);
         if (output.binary_sensor != nullptr) {
@@ -283,8 +306,8 @@ void CrowAlarmPanel::handle_frame_(uint8_t type, const std::vector<uint8_t> &dat
         ESP_LOGW(TAG, "Zone state invalid length, discarding");
         break;
       }
-      ESP_LOGV(TAG, "Zone state received [%s]", hex_pretty(data).c_str());
-      bool clear = true;
+      CROW_LOG_FRAME(changed, "Zones open: %s | alarmed: %s | bypassed: %s [%s]", bit_list(data[1]).c_str(),
+                     bit_list(data[2]).c_str(), bit_list(data[3]).c_str(), hex_pretty(data).c_str());
       for (const auto &zone : this->zones_) {
         bool triggered = ((data[1] >> (zone.zone - 1)) & 0x01);
         bool triggered_alarmed = ((data[2] >> (zone.zone - 1)) & 0x01);
@@ -297,12 +320,8 @@ void CrowAlarmPanel::handle_frame_(uint8_t type, const std::vector<uint8_t> &dat
           zone.bypass_binary_sensor->publish_state(bypassed);
         }
 
-        if (triggered) {
-          ESP_LOGV(TAG, "Zone %d active", zone.zone);
-          // Zone activity says nothing about the arm state (PIRs move while armed Stay),
-          // so the arm state only follows the panel's 0x11 frames.
-          clear = false;
-        }
+        // Zone activity says nothing about the arm state (PIRs move while armed Stay),
+        // so the arm state only follows the panel's 0x11 frames.
         if (triggered_alarmed && this->is_armed()) {
           if (this->armed_state_ != nullptr) {
             this->publish_text_sensor_if_changed_(this->armed_state_, &this->last_armed_state_, "pending");
@@ -312,11 +331,7 @@ void CrowAlarmPanel::handle_frame_(uint8_t type, const std::vector<uint8_t> &dat
             this->alarm_control_panel_->publish_panel_state(alarm_control_panel::ACP_STATE_PENDING);
           }
           ESP_LOGD(TAG, "Alarm pending from zone %d", zone.zone);
-          clear = false;
         }
-      }
-      if (clear) {
-        ESP_LOGV(TAG, "All zones clear");
       }
       break;
     }
@@ -341,7 +356,15 @@ void CrowAlarmPanel::handle_frame_(uint8_t type, const std::vector<uint8_t> &dat
     }
     case PANEL_STATUS: {
       if (data.size() < 3) {
+        ESP_LOGW(TAG, "Panel status (0x10) too short, discarding");
         break;
+      }
+      {
+        const uint8_t b1 = data[1];
+        const uint8_t b2 = data[2];
+        const char *ready = b2 == 0xC1 ? "ready" : b2 == 0xC0 ? "not ready (zone open)" : "ready byte unknown";
+        CROW_LOG_FRAME(changed, "Panel status: AC %s, battery %s, %s [%s]", (b1 & 0x02) ? "FAILED" : "ok",
+                       (b1 & 0x01) ? "LOW" : "ok", ready, hex_pretty(data).c_str());
       }
       if (this->panel_ready_ != nullptr) {
         uint8_t b = data[2];
@@ -396,7 +419,7 @@ void CrowAlarmPanel::handle_frame_(uint8_t type, const std::vector<uint8_t> &dat
           }
         }
       }
-      ESP_LOGV(TAG, "Panel info (0x23) [%s]", hex_pretty(data).c_str());
+      CROW_LOG_FRAME(changed, "Panel info (hardware/firmware) [%s]", hex_pretty(data).c_str());
       break;
     }
     case KEYPRESS: {
@@ -413,8 +436,20 @@ void CrowAlarmPanel::handle_frame_(uint8_t type, const std::vector<uint8_t> &dat
         ESP_LOGW(TAG, "Panel clock (0x54) too short, discarding");
         break;
       }
-      ESP_LOGV(TAG, "Panel clock tick: minute counter %u, seconds %u, date %02u-%02u-%02u [%s]", data[2], data[3],
-               data[4], data[5], data[6], hex_pretty(data).c_str());
+      {
+        static const char *const DAYS[] = {"?", "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+        const char *dow = data[0] <= 7 ? DAYS[data[0]] : "?";
+        const unsigned minutes = (unsigned(data[1]) << 8) | data[2];
+        // A clock line every hour (and the first after boot) at DEBUG; the 15 s ticks in between at VERBOSE.
+        const uint32_t now = millis();
+        const bool show = !this->clock_logged_ || now - this->last_clock_log_ms_ > 3600000;
+        if (show) {
+          this->clock_logged_ = true;
+          this->last_clock_log_ms_ = now;
+        }
+        CROW_LOG_FRAME(show, "Panel clock: %s %02u:%02u:%02u %02u-%02u-%04u [%s]", dow, minutes / 60, minutes % 60,
+                       data[3], data[4], data[5], 2000 + data[6], hex_pretty(data).c_str());
+      }
       break;
     }
     case RESPONSE_TIME:
@@ -454,7 +489,7 @@ void CrowAlarmPanel::handle_frame_(uint8_t type, const std::vector<uint8_t> &dat
       }
       CrowAlarmPanelKeypad keypad = this->find_keypad_(data[0]);
       if (data[1] == 0x00) {
-        ESP_LOGV(TAG, "%s in normal state [%02x.%s]", keypad.name.c_str(), type, hex_pretty(data).c_str());
+        CROW_LOG_FRAME(changed, "%s in normal state [%02x.%s]", keypad.name.c_str(), type, hex_pretty(data).c_str());
       } else if (data[1] == 0x02) {
         ESP_LOGD(TAG, "%s in installer mode [%02x.%s]", keypad.name.c_str(), type, hex_pretty(data).c_str());
       } else if (data[1] == 0x03) {
@@ -509,7 +544,7 @@ void CrowAlarmPanel::handle_frame_(uint8_t type, const std::vector<uint8_t> &dat
       break;
     }
     default:
-      ESP_LOGD(TAG, "Unknown [%02x.%s]", type, hex_pretty(data).c_str());
+      CROW_LOG_FRAME(changed, "Unknown frame type 0x%02X, not decoded yet [%s]", type, hex_pretty(data).c_str());
       break;
   }
   this->on_message_trigger_->trigger(type, data);

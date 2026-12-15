@@ -63,14 +63,7 @@ crow_alarm_panel:
     - name: "Main Keypad"
       address: 0
 
-  on_message:              # optional: log every bus frame (skips keypresses so codes never reach logs)
-    - if:
-        condition:
-          lambda: "return type != 0xA1;"
-        then:
-          - logger.log:
-              format: "%02x -  %s"
-              args: ["type", "esphome::crow_alarm_panel::hex_pretty(data).c_str()"]
+  # Optional: on_message runs for every frame (type, data) if you want your own automation.
 
 alarm_control_panel:
   - platform: crow_alarm_panel
@@ -174,6 +167,14 @@ Connect your ESP32 to the alarm panel keypad bus:
   (removed on receive, added on send).
 - Frame = type byte + payload; the receiver drops the closing flag.
 
+### Logging
+
+Every frame is logged by the component in plain words with its raw hex at the end, e.g.
+`Panel status: AC ok, battery ok, ready [00.00.C1.00.00]`. Frames that repeat (outputs, zones,
+status, panel info, keypad state) log at DEBUG only when their content changes and at VERBOSE
+otherwise; the clock logs hourly. Unknown frame types log as `Unknown frame type 0x.., not decoded yet`
+so they can be studied later. Keypress digits are never logged.
+
 ### Message types
 
 | Type | Meaning | Handling |
@@ -189,7 +190,7 @@ Connect your ESP32 to the alarm panel keypad bus:
 | 0x20 | Event log entry while scrolling MEM (see below) | Log with names |
 | 0x23 | Panel info: hardware (BE16 bytes 1–2, e.g. v908), firmware (bytes 3–4) | Entities |
 | 0x50 | Output bitmask (bit = output) | Output entities |
-| 0x54 | Clock tick every 15 s: `07.00.MM.SS.DD.MM.YY` | Verbose log |
+| 0x54 | Panel clock every 15 s: day of week (1 = Sun), minutes since midnight (BE16), seconds, day, month, year — e.g. `07.01.1B.0F.0C.0C.1A` = Sat 04:43:15 12-12-2026 | Log hourly |
 | 0xA0 | Keypad left the event log | Log |
 | 0xA1 | Keypress (keypad → panel; also what the ESP sends) | Log (key names only, digits masked) |
 | 0xA9 | Keypad asks for an event log entry (data[1] = slot) | Log |

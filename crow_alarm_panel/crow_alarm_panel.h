@@ -1,5 +1,7 @@
 #pragma once
 
+#include <map>
+
 #include "crow_alarm_panel_zone_binary_sensor.h"
 #include "esphome/components/binary_sensor/binary_sensor.h"
 #include "esphome/components/switch/switch.h"
@@ -56,9 +58,9 @@ static const uint8_t MEMORY_EXIT = 0xA0;     // keypad left the event log (MEM) 
 static const uint8_t MEMORY_DISPLAY = 0xA9;  // keypad asks for an event log entry: data[1] = slot
 
 static const uint8_t OUTPUT_STATE = 0x50;  // PGM/output relay bitmask
-// 0x54 panel clock tick, every 15 s: 07.00.MM.SS.DD.MM.YY — data[2] counts minutes,
-//   data[3] = seconds (00/0F/1E/2D), data[4..6] = day, month, year (0C.0C.1A = 12-12-26).
-//   data[0..1] not decoded. Log only.
+// 0x54 panel clock, every 15 s: DOW.MM_hi.MM_lo.SS.DD.MO.YY
+//   data[0] = day of week (1 = Sunday ... 7 = Saturday), data[1..2] = minutes since midnight (BE16),
+//   data[3] = seconds, data[4..6] = day, month, year (2000+). Example 07.01.1B.0F.0C.0C.1A = Sat 04:43:15 12-12-2026.
 static const uint8_t PANEL_CLOCK = 0x54;
 // 0x23 panel info — stable on Elite-S v908.3: 00.03.8C.02.01.00.23.03
 //   bytes 1-2 BE16 → hardware (0x038C=908). PCB sticker reads V908.3; bus reports v908 only.
@@ -284,6 +286,11 @@ class CrowAlarmPanel : public Component {
   InternalGPIOPin *data_pin_{nullptr};
   uint8_t keypad_address_{0};
   uint32_t frames_dropped_logged_{0};
+  // Last payload per frame type: repeating frames log at DEBUG only when they change.
+  std::map<uint8_t, std::vector<uint8_t>> last_frame_;
+  uint32_t last_clock_log_ms_{0};
+  bool clock_logged_{false};
+  bool frame_changed_(uint8_t type, const std::vector<uint8_t> &data);
   text_sensor::TextSensor *armed_state_{nullptr};
   binary_sensor::BinarySensor *panel_ready_{nullptr};
   binary_sensor::BinarySensor *mains_power_{nullptr};
