@@ -78,6 +78,16 @@ void IRAM_ATTR HOT CrowAlarmPanelStore::interrupt(CrowAlarmPanelStore *arg) {
   arg->boundary_buffer_ = (uint8_t) ((arg->boundary_buffer_ << 1) | data_bit);
 
   if (arg->inside_) {
+    // HDLC bit-stuffing: the sender inserts a 0 after five consecutive 1s so data never
+    // looks like the 0x7E flag. Drop that 0, otherwise every later bit in the frame is
+    // shifted (e.g. 0x9F read as 0x1F, 0x0C.0C.1A read as 0x18.18.34).
+    // A flag ends with six 1s then 0, so ones_ is 6 there and the flag is not affected.
+    if (!data_bit && arg->ones_ == 5) {
+      arg->ones_ = 0;
+      return;
+    }
+    arg->ones_ = data_bit ? (uint8_t) (arg->ones_ + 1) : 0;
+
     uint8_t idx = arg->num_bits_ / 8;
     arg->buffer[idx] = (arg->buffer[idx] >> 1) | ((data_bit ? 1 : 0) << 7);
     arg->num_bits_++;
@@ -105,6 +115,7 @@ void IRAM_ATTR HOT CrowAlarmPanelStore::interrupt(CrowAlarmPanelStore *arg) {
 
   if (arg->boundary_buffer_ == BOUNDARY) {
     arg->inside_ = true;
+    arg->ones_ = 0;
     return;
   }
 }
@@ -317,25 +328,19 @@ void CrowAlarmPanel::loop() {
           }
         }
         if (data[0] == 0x00) {
-          uint8_t b1 = data[1];
-          if (b1 == 0x01) {
-            break;
-          }
-          const bool ac_fail = (b1 & 0x02) != 0;
-          const bool ac_ok = (b1 == 0x00);
-          if (this->mains_power_ != nullptr) {
-            if (ac_fail) {
-              this->mains_power_->publish_state(true);
-            } else if (ac_ok) {
-              this->mains_power_->publish_state(false);
+          // byte1 is a bitfield: bit1 = AC mains fail, bit0 = battery low.
+          // 0x00 AC ok, 0x02 AC lost (battery fine), 0x03 AC lost + battery low,
+          // 0x01 AC back but battery still low (seen briefly on restore, also a failing battery).
+          const uint8_t b1 = data[1];
+          if (b1 <= 0x03) {
+            if (this->mains_power_ != nullptr) {
+              this->mains_power_->publish_state((b1 & 0x02) != 0);
             }
-          }
-          if (this->battery_state_ != nullptr) {
-            if (b1 == 0x03) {
-              this->battery_state_->publish_state(true);
-            } else if (b1 == 0x02 || ac_ok) {
-              this->battery_state_->publish_state(false);
+            if (this->battery_state_ != nullptr) {
+              this->battery_state_->publish_state((b1 & 0x01) != 0);
             }
+          } else {
+            ESP_LOGD(TAG, "Panel status (0x10) unknown power byte 0x%02X [%s]", b1, hex_pretty(data).c_str());
           }
         }
         break;
@@ -468,7 +473,10 @@ void CrowAlarmPanel::loop() {
           break;
         }
         // CrowAlarmPanelKeypad keypad = this->find_keypad_(data[0]);
-        ESP_LOGD(TAG, "Memory event #%d ", data[1]);
+        // Slot byte: event# = slot (0xC8 = #200). Byte 2 = event code (6E/6F AC fail/restore,
+        // 4E/4F battery low/ok, 2B armed by button, 5C opened by user — partial).
+        ESP_LOGD(TAG, "Memory event slot 0x%02X code 0x%02X [%s]", data[1], data.size() > 2 ? data[2] : 0,
+                 hex_pretty(data).c_str());
         break;
       }
       default:

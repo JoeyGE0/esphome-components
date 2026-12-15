@@ -31,11 +31,10 @@ inline std::string hex_pretty(const std::vector<uint8_t> &data) {
 }
 
 // 0x10 panel status (payload after address byte):
-//   byte1: 0x00=AC OK, 0x02=AC just lost, 0x03=AC fail/on battery, 0x01=restore transition (field-validated).
-//   byte2: 0xC1=ready, 0xC0=not ready (zone open). C2/C3 flicker with zones; use byte1 for power.
-//   mains_power sensor: true when byte1 is 0x02 or 0x03; false on 0x00. Ignore 0x01.
-//   battery_state: true when byte1==0x03 (battery low). Field-tested AC fail + batt low only;
-//     AC OK + batt low not tested (rare on this panel).
+//   byte1 bitfield: bit1 = AC mains fail, bit0 = battery low
+//     (0x00 ok, 0x02 AC lost, 0x03 AC lost + batt low, 0x01 AC back / batt still low).
+//   byte2: 0xC1=ready, 0xC0=not ready (zone open). C2/C3 flicker with zones.
+// The bus is HDLC-style: 0x7E flags and a 0 bit stuffed after five 1s (removed in the ISR).
 static const uint8_t PANEL_STATUS = 0x10;    // panel status — byte1 AC power, byte2 ready (C1/C0)
 static const uint8_t ARMED_STATE = 0x11;       // armed_away, arming, disarmed, pending
 static const uint8_t ZONE_STATE = 0x12;        // zone triggered / alarmed / bypassed bitmasks
@@ -48,9 +47,10 @@ static const uint8_t SETTING_VALUE3 = 0x18;  // for flashing LEDs > 255
 
 static const uint8_t RESPONSE_TIME = 0x19;     // entry/exit delay setting (minutes BE16)
 static const uint8_t MEMORY_EVENT = 0x20;      // MEM log broadcast (panel → bus)
-// 0x20 payload (9 bytes, after address): [0]=00, [1]=event slot (0xC8+event#-200),
-// [2]=event type (partial: 6E=AC fail, 1A=low batt, D7/19=restore, 97=batt OK, 70=live fault, 2B=armed, 5C=open),
-// [3-5]=timestamp (same LCD time → same bytes; formula not decoded), [6-8]=tail/flags (34.84=on battery, 68.08=restored).
+// 0x20 payload (after address): [0]=00, [1]=slot (0xC8 = event #200), [2]=event code
+//   (6E/6F AC fail/restore, 4E/4F battery low/ok, 2B armed by btn, 5C open by user; partial),
+//   [3..7]=timestamp; [6] low 5 bits = day of month, upper bits of [6..7] track month (Mar/Apr/Jun 2026 = 11/12/14; unconfirmed).
+//   Old notes read [6..8] as power flags: that was a bit-stuffing artefact.
 
 static const uint8_t OUTPUT_STATE = 0x50;      // PGM/output relay bitmask
 static const uint8_t LCD_CONTENT = 0x54;       // 0x54 bus payload — log only
@@ -115,6 +115,7 @@ class CrowAlarmPanelStore {
   ISRInternalGPIOPin data_pin_;
   uint8_t num_bits_{0};
   uint8_t boundary_buffer_{0};
+  uint8_t ones_{0};  // consecutive 1 bits, for HDLC un-stuffing
 
  public:
   static const uint32_t BUS_IDLE_TIMEOUT_US = 5000;          // 5ms idle = bus free
