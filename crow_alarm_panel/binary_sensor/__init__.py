@@ -54,6 +54,10 @@ CONFIG_SCHEMA = cv.typed_schema(
 
 
 def _bypass_sensor_name(zone_config):
+    # On its own sub-device the zone's name is already the device name,
+    # so HA shows "<Device> Bypassed".
+    if CONF_DEVICE_ID in zone_config:
+        return "Bypassed"
     if CONF_NAME in zone_config:
         return f"{zone_config[CONF_NAME]} Bypassed"
     return f"Zone {zone_config[CONF_ZONE]} Bypassed"
