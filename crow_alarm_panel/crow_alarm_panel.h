@@ -10,10 +10,25 @@
 #include "esphome/components/alarm_control_panel/alarm_control_panel_state.h"
 
 #include <bitset>
+#include <string>
 #include <vector>
 
 namespace esphome {
 namespace crow_alarm_panel {
+
+// ESPHome 2026.11 removed the std::string format_hex_pretty() helper.
+// Own copy so logging works on every ESPHome version.
+inline std::string hex_pretty(const std::vector<uint8_t> &data) {
+  static const char HEX_CHARS[] = "0123456789ABCDEF";
+  std::string out;
+  out.reserve(data.size() * 3);
+  for (size_t i = 0; i < data.size(); i++) {
+    if (i) out += '.';
+    out += HEX_CHARS[data[i] >> 4];
+    out += HEX_CHARS[data[i] & 0x0F];
+  }
+  return out;
+}
 
 // 0x10 panel status (payload after address byte):
 //   byte1: 0x00=AC OK, 0x02=AC just lost, 0x03=AC fail/on battery, 0x01=restore transition (field-validated).

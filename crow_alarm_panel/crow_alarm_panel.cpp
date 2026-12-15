@@ -215,7 +215,7 @@ void CrowAlarmPanel::loop() {
       this->store_.data_length = 0;
     }
 
-    ESP_LOGD(TAG, "Received data: [%02x.%s]", type, format_hex_pretty(data).c_str());
+    ESP_LOGD(TAG, "Received data: [%02x.%s]", type, hex_pretty(data).c_str());
 
     switch (type) {
       case OUTPUT_STATE:
@@ -223,7 +223,7 @@ void CrowAlarmPanel::loop() {
           ESP_LOGW(TAG, "Output state too short, discarding");
           break;
         }
-        ESP_LOGD(TAG, "Output state [%s]", format_hex_pretty(data).c_str());
+        ESP_LOGD(TAG, "Output state [%s]", hex_pretty(data).c_str());
         for (CrowAlarmPanelOutput output : this->outputs_) {
           bool on = ((data[0] >> (output.number - 1)) & 0x01);
           if (output.binary_sensor != nullptr) {
@@ -239,7 +239,7 @@ void CrowAlarmPanel::loop() {
           ESP_LOGW(TAG, "Zone state invalid length, discarding");
           return;
         }
-        ESP_LOGD(TAG, "Zone state received [%s]", format_hex_pretty(data).c_str());
+        ESP_LOGD(TAG, "Zone state received [%s]", hex_pretty(data).c_str());
         bool clear = true;
         for (CrowAlarmPanelZone zone : this->zones_) {
           bool triggered = ((data[1] >> (zone.zone - 1)) & 0x01);
@@ -284,24 +284,24 @@ void CrowAlarmPanel::loop() {
         if (armed_state_ != nullptr) {
           if (data[0] == 0x00 && data[1] == 0x01) {
             this->armed_state_->publish_state("arming");
-            ESP_LOGD(TAG, "Arming [%02x.%s]", type, format_hex_pretty(data).c_str());
+            ESP_LOGD(TAG, "Arming [%02x.%s]", type, hex_pretty(data).c_str());
             if (this->alarm_control_panel_ != nullptr) {
               this->alarm_control_panel_->publish_state(alarm_control_panel::ACP_STATE_ARMING);
             }
           } else if (data[0] == 0x01 && data[1] == 0x00) {
             this->armed_state_->publish_state("armed_away");
-            ESP_LOGD(TAG, "Armed Away [%02x.%s]", type, format_hex_pretty(data).c_str());
+            ESP_LOGD(TAG, "Armed Away [%02x.%s]", type, hex_pretty(data).c_str());
             if (this->alarm_control_panel_ != nullptr) {
               this->alarm_control_panel_->publish_state(alarm_control_panel::ACP_STATE_ARMED_AWAY);
             }
           } else if (data[0] == 0x00 && data[1] == 0x00) {
             this->armed_state_->publish_state("disarmed");
-            ESP_LOGD(TAG, "Disarmed [%02x.%s]", type, format_hex_pretty(data).c_str());
+            ESP_LOGD(TAG, "Disarmed [%02x.%s]", type, hex_pretty(data).c_str());
             if (this->alarm_control_panel_ != nullptr) {
               this->alarm_control_panel_->publish_state(alarm_control_panel::ACP_STATE_DISARMED);
             }
           } else {
-            ESP_LOGD(TAG, "Armed state unknown [%02x.%s]", type, format_hex_pretty(data).c_str());
+            ESP_LOGD(TAG, "Armed state unknown [%02x.%s]", type, hex_pretty(data).c_str());
           }
         }
         break;
@@ -348,14 +348,14 @@ void CrowAlarmPanel::loop() {
         if (data.size() < 5) {
           ESP_LOGW(TAG, "Panel info (0x23) too short for HW/FW");
         } else if (!frame_valid) {
-          ESP_LOGW(TAG, "Panel info (0x23) ignored (bad tail): [%s]", format_hex_pretty(data).c_str());
+          ESP_LOGW(TAG, "Panel info (0x23) ignored (bad tail): [%s]", hex_pretty(data).c_str());
         } else {
           int main = (int) ((uint16_t(data[1]) << 8) | data[2]);
           int s1 = data[3];
           int s2 = data[4];
           if (!panel_info_values_sane_(main, s1, s2)) {
             ESP_LOGW(TAG, "Panel info (0x23) ignored (out of range): hw=%d fw=%d.%d [%s]", main, s1, s2,
-                     format_hex_pretty(data).c_str());
+                     hex_pretty(data).c_str());
           } else {
             if (this->hardware_version_ != nullptr) {
               char hw[16];
@@ -369,7 +369,7 @@ void CrowAlarmPanel::loop() {
             }
           }
         }
-        ESP_LOGD(TAG, "Panel info (0x23) [%s]", format_hex_pretty(data).c_str());
+        ESP_LOGD(TAG, "Panel info (0x23) [%s]", hex_pretty(data).c_str());
         break;
       }
       case KEYPRESS: {
@@ -384,7 +384,7 @@ void CrowAlarmPanel::loop() {
         }
         CrowAlarmPanelKeypad keypad = this->find_keypad_(data[0]);
         ESP_LOGD(TAG, "Key %s (%d) pressed on %s [%02x.%s]", KEYS[key], key, keypad.name.c_str(), type,
-                 format_hex_pretty(data).c_str());
+                 hex_pretty(data).c_str());
         break;
       }
       case LCD_CONTENT: {
@@ -392,7 +392,7 @@ void CrowAlarmPanel::loop() {
           ESP_LOGW(TAG, "LCD content (0x54) too short, discarding");
           break;
         }
-        ESP_LOGV(TAG, "LCD 0x54 %s", format_hex_pretty(data).c_str());
+        ESP_LOGV(TAG, "LCD 0x54 %s", hex_pretty(data).c_str());
         break;
       }
       case RESPONSE_TIME:
@@ -408,7 +408,7 @@ void CrowAlarmPanel::loop() {
           break;
         }
         CrowAlarmPanelKeypad keypad = this->find_keypad_(data[0]);
-        ESP_LOGD(TAG, "%s command [%02x.%s]", keypad.name.c_str(), type, format_hex_pretty(data).c_str());
+        ESP_LOGD(TAG, "%s command [%02x.%s]", keypad.name.c_str(), type, hex_pretty(data).c_str());
         break;
       }
       case KEYPAD_STATE: {
@@ -418,18 +418,18 @@ void CrowAlarmPanel::loop() {
         }
         CrowAlarmPanelKeypad keypad = this->find_keypad_(data[0]);
         if (data[1] == 00) {
-          ESP_LOGD(TAG, "%s in normal state [%02x.%s]", keypad.name.c_str(), type, format_hex_pretty(data).c_str());
+          ESP_LOGD(TAG, "%s in normal state [%02x.%s]", keypad.name.c_str(), type, hex_pretty(data).c_str());
         } else if (data[1] == 02) {
-          ESP_LOGD(TAG, "%s in installer mode [%02x.%s]", keypad.name.c_str(), type, format_hex_pretty(data).c_str());
+          ESP_LOGD(TAG, "%s in installer mode [%02x.%s]", keypad.name.c_str(), type, hex_pretty(data).c_str());
         } else if (data[1] == 03) {
           if (data.size() < 3) {
             ESP_LOGW(TAG, "Keypad programming state too short, discarding");
             break;
           }
           ESP_LOGD(TAG, "%s programming %d [%02x.%s]", keypad.name.c_str(), data[2], type,
-                   format_hex_pretty(data).c_str());
+                   hex_pretty(data).c_str());
         } else {
-          ESP_LOGD(TAG, "%s state unknown [%02x.%s]", keypad.name.c_str(), type, format_hex_pretty(data).c_str());
+          ESP_LOGD(TAG, "%s state unknown [%02x.%s]", keypad.name.c_str(), type, hex_pretty(data).c_str());
         }
         break;
       }
@@ -439,7 +439,7 @@ void CrowAlarmPanel::loop() {
           break;
         }
         ESP_LOGD(TAG, "Address %d-%d has options: %s [%02x.%s]", data[3], data[4], binary_indices(data[2]).c_str(),
-                 type, format_hex_pretty(data).c_str());
+                 type, hex_pretty(data).c_str());
         break;
       }
       case SETTING_VALUE2: {
@@ -449,7 +449,7 @@ void CrowAlarmPanel::loop() {
         }
         // CrowAlarmPanelKeypad keypad = this->find_keypad_(data[0]);
         ESP_LOGD(TAG, "Address %d-%d has value %d [%02x.%s]", data[2], data[3], data[1], type,
-                 format_hex_pretty(data).c_str());
+                 hex_pretty(data).c_str());
         break;
       }
       case SETTING_VALUE3: {
@@ -459,7 +459,7 @@ void CrowAlarmPanel::loop() {
         }
         // CrowAlarmPanelKeypad keypad = this->find_keypad_(data[0]);
         ESP_LOGD(TAG, "Address %d-%d has value %d [%02x.%s]", data[3], data[4], (data[1] << 8) | data[2], type,
-                 format_hex_pretty(data).c_str());
+                 hex_pretty(data).c_str());
         break;
       }
       case MEMORY_EVENT: {
@@ -472,7 +472,7 @@ void CrowAlarmPanel::loop() {
         break;
       }
       default:
-        ESP_LOGD(TAG, "Unknown [%02x.%s]", type, format_hex_pretty(data).c_str());
+        ESP_LOGD(TAG, "Unknown [%02x.%s]", type, hex_pretty(data).c_str());
         break;
     }
     this->on_message_trigger_->trigger(type, data);
@@ -681,7 +681,7 @@ void CrowAlarmPanel::send_packet(uint8_t type, const std::vector<uint8_t> &data)
     yield();
   }
 
-  ESP_LOGI(TAG, "Sending packet: [%s]", format_hex_pretty(packet).c_str());
+  ESP_LOGI(TAG, "Sending packet: [%s]", hex_pretty(packet).c_str());
 
   // Send it (blocks until complete)
   this->send_packet_blocking_(packet);

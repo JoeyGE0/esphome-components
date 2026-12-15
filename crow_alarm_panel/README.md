@@ -69,7 +69,7 @@ crow_alarm_panel:
         format: "%02x -  %s"
         args: 
         - "type"
-        - "format_hex_pretty(data).c_str()"
+        - "esphome::crow_alarm_panel::hex_pretty(data).c_str()"
 
 text_sensor:
   - platform: crow_alarm_panel
