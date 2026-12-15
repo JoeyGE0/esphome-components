@@ -578,9 +578,9 @@ void IRAM_ATTR CrowAlarmPanel::send_packet_blocking_(const std::vector<uint8_t> 
   }
 
   // Wait for a full clock cycle to hopefully synchronize better
-  if (!this->wait_for_clock_edge_(HIGH, CrowAlarmPanelStore::TX_START_TIMEOUT_US) ||
-      !this->wait_for_clock_edge_(LOW, CrowAlarmPanelStore::TX_START_TIMEOUT_US) ||
-      !this->wait_for_clock_edge_(HIGH, CrowAlarmPanelStore::TX_START_TIMEOUT_US)) {
+  if (!this->wait_for_clock_edge_(true, CrowAlarmPanelStore::TX_START_TIMEOUT_US) ||
+      !this->wait_for_clock_edge_(false, CrowAlarmPanelStore::TX_START_TIMEOUT_US) ||
+      !this->wait_for_clock_edge_(true, CrowAlarmPanelStore::TX_START_TIMEOUT_US)) {
     // Release data pin back to input (idle high via panel pull-up) before bailing
     this->data_pin_->pin_mode(gpio::FLAG_INPUT);
     return;
@@ -594,16 +594,16 @@ void IRAM_ATTR CrowAlarmPanel::send_packet_blocking_(const std::vector<uint8_t> 
       this->data_pin_->pin_mode(gpio::FLAG_INPUT);  // release line for logic high
     } else {
       this->data_pin_->pin_mode(gpio::FLAG_OUTPUT);
-      this->data_pin_->digital_write(LOW);  // actively pull low for 0
+      this->data_pin_->digital_write(false);  // actively pull low for 0
     }
 
     // Wait for falling edge to ensure the panel has sampled the bit
-    if (!this->wait_for_clock_edge_(LOW, CrowAlarmPanelStore::TX_BIT_TIMEOUT_US)) {
+    if (!this->wait_for_clock_edge_(false, CrowAlarmPanelStore::TX_BIT_TIMEOUT_US)) {
       break;
     }
 
     // Wait for rising edge before next bit. This prevents the line from releasing high too early
-    if (!this->wait_for_clock_edge_(HIGH, CrowAlarmPanelStore::TX_BIT_TIMEOUT_US)) {
+    if (!this->wait_for_clock_edge_(true, CrowAlarmPanelStore::TX_BIT_TIMEOUT_US)) {
       break;
     }
   }
