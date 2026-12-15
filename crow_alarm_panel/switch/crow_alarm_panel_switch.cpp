@@ -11,8 +11,9 @@ void CrowAlarmPanelSwitch::dump_config() {
 }
 
 void CrowAlarmPanelOutputSwitch::write_state(bool state) {
-  this->parent_->set_output(this->output_number_, state);
-  this->publish_state(state);
+  // Not implemented on the bus: keep the real state (from 0x50) instead of faking it.
+  ESP_LOGW(TAG, "Output %u control is not supported yet; state follows the panel", this->output_number_);
+  this->publish_state(this->state);
 }
 
 void CrowAlarmPanelOutputSwitch::dump_config() {

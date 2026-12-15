@@ -7,6 +7,22 @@ namespace crow_alarm_panel {
 
 static const char *TAG = "crow_alarm_panel";
 
+// Name for a key code without revealing digits (digits are user codes).
+static std::string key_name(uint8_t key) {
+  if (key <= 9) return "digit";
+  switch (key) {
+    case 0x10: return "PROGRAM";
+    case 0x11: return "ENTER";
+    case 0x15: return "MEM";
+    case 0x16: return "CONTROL";
+    default: break;
+  }
+  if (key < sizeof(KEYS) / sizeof(KEYS[0])) return KEYS[key];
+  char buf[8];
+  snprintf(buf, sizeof(buf), "0x%02X", key);
+  return buf;
+}
+
 static bool panel_info_frame_valid_(const std::vector<uint8_t> &data) {
   if (data.size() < 8) {
     return false;
@@ -36,14 +52,16 @@ void CrowAlarmPanelStore::setup(InternalGPIOPin *clock_pin, InternalGPIOPin *dat
   this->clock_pin_ = clock_pin->to_isr();
   this->data_pin_ = data_pin->to_isr();
   memset(this->buffer, 0, sizeof(this->buffer));
-  memset(this->buffer2, 0, sizeof(this->buffer2));
-  this->data_length = 0;
+  memset(this->frames_, 0, sizeof(this->frames_));
+  memset(this->frame_lengths_, 0, sizeof(this->frame_lengths_));
+  this->frame_head_ = 0;
+  this->frame_tail_ = 0;
   this->num_bits_ = 0;
   this->boundary_buffer_ = 0;
   clock_pin->attach_interrupt(CrowAlarmPanelStore::interrupt, this, gpio::INTERRUPT_FALLING_EDGE);
 }
 
-std::string binary_indices(uint8_t byte) {
+static std::string binary_indices(uint8_t byte) {
   std::string str;
   for (uint8_t i = 0; i < 8; i++) {
     if ((byte >> i) & 0x01) {
@@ -93,9 +111,17 @@ void IRAM_ATTR HOT CrowAlarmPanelStore::interrupt(CrowAlarmPanelStore *arg) {
     arg->num_bits_++;
 
     if (arg->boundary_buffer_ == BOUNDARY) {
-      //  Save data
-      memcpy(arg->buffer2, arg->buffer, arg->num_bits_ / 8);
-      arg->data_length = arg->num_bits_ / 8;
+      //  Save data into the frame queue (drop and count if the loop has fallen behind)
+      const uint8_t head = arg->frame_head_;
+      const uint8_t next = (uint8_t) ((head + 1) % FRAME_QUEUE_SIZE);
+      if (next == arg->frame_tail_) {
+        arg->frames_dropped_ = arg->frames_dropped_ + 1;
+      } else {
+        const uint8_t len = arg->num_bits_ / 8;
+        memcpy(arg->frames_[head], arg->buffer, len);
+        arg->frame_lengths_[head] = len;
+        arg->frame_head_ = next;
+      }
       //  Reset
       memset(arg->buffer, 0, BUFFER_LENGTH);
       arg->boundary_buffer_ = 0;
@@ -141,21 +167,8 @@ void CrowAlarmPanel::setup() {
   if (this->armed_state_ != nullptr) {
     this->armed_state_->publish_state("disarmed");
   }
-  if (this->hardware_version_ != nullptr) {
-    this->publish_text_sensor_if_changed_(this->hardware_version_, &this->last_hardware_state_, "unknown");
-  }
-  if (this->firmware_version_ != nullptr) {
-    this->publish_text_sensor_if_changed_(this->firmware_version_, &this->last_firmware_state_, "unknown");
-  }
-  if (this->panel_ready_ != nullptr) {
-    this->panel_ready_->publish_state(false);
-  }
-  if (this->mains_power_ != nullptr) {
-    this->mains_power_->publish_state(false);
-  }
-  if (this->battery_state_ != nullptr) {
-    this->battery_state_->publish_state(false);
-  }
+  // Panel ready / mains / battery / versions stay unknown until the panel reports them,
+  // so a reboot during an AC fail does not show a false "OK".
   if (this->panel_bus_connected_ != nullptr) {
     this->panel_bus_connected_->publish_state(false);
     this->panel_bus_connected_published_ = false;
@@ -170,6 +183,15 @@ void CrowAlarmPanel::dump_config() {
   ESP_LOGCONFIG(TAG, "Crow Alarm Panel:");
   LOG_PIN("  Clock Pin: ", this->clock_pin_);
   LOG_PIN("  Data Pin: ", this->data_pin_);
+  ESP_LOGCONFIG(TAG, "  Keypad address: %u", this->keypad_address_);
+  ESP_LOGCONFIG(TAG, "  Zones: %u, outputs: %u, keypads: %u", (unsigned) this->zones_.size(),
+                (unsigned) this->outputs_.size(), (unsigned) this->keypads_.size());
+  for (const auto &zone : this->zones_) {
+    if (zone.motion_binary_sensor != nullptr) {
+      LOG_BINARY_SENSOR("  ", "Zone", zone.motion_binary_sensor);
+      ESP_LOGCONFIG(TAG, "    Zone number: %u", zone.zone);
+    }
+  }
 }
 
 void CrowAlarmPanel::publish_text_sensor_if_changed_(text_sensor::TextSensor *sensor, std::string *last_state,
@@ -206,284 +228,280 @@ void CrowAlarmPanel::update_panel_bus_connected_() {
   }
 }
 
-void CrowAlarmPanel::loop() {
-  if (this->store_.data_length) {
-    if (this->store_.data_length < 2) {
-      ESP_LOGW(TAG, "Discarding short frame (%d bytes)", this->store_.data_length);
-      InterruptLock lock;
-      memset(this->store_.buffer2, 0, BUFFER_LENGTH);
-      this->store_.data_length = 0;
-      return;
+void CrowAlarmPanel::handle_frame_(uint8_t type, const std::vector<uint8_t> &data) {
+  ESP_LOGD(TAG, "Received data: [%02x.%s]", type, type == KEYPRESS ? "(keypress)" : hex_pretty(data).c_str());
+
+  switch (type) {
+    case OUTPUT_STATE:
+      if (data.size() < 1) {
+        ESP_LOGW(TAG, "Output state too short, discarding");
+        break;
+      }
+      ESP_LOGD(TAG, "Output state [%s]", hex_pretty(data).c_str());
+      for (CrowAlarmPanelOutput output : this->outputs_) {
+        bool on = ((data[0] >> (output.number - 1)) & 0x01);
+        if (output.binary_sensor != nullptr) {
+          output.binary_sensor->publish_state(on);
+        }
+        if (output.the_switch != nullptr) {
+          output.the_switch->publish_state(on);
+        }
+      }
+      break;
+    case ZONE_STATE: {
+      if (data.size() < 6) {
+        ESP_LOGW(TAG, "Zone state invalid length, discarding");
+        break;
+      }
+      ESP_LOGD(TAG, "Zone state received [%s]", hex_pretty(data).c_str());
+      bool clear = true;
+      for (CrowAlarmPanelZone zone : this->zones_) {
+        bool triggered = ((data[1] >> (zone.zone - 1)) & 0x01);
+        bool triggered_alarmed = ((data[2] >> (zone.zone - 1)) & 0x01);
+        bool bypassed = ((data[3] >> (zone.zone - 1)) & 0x01);
+
+        if (zone.motion_binary_sensor != nullptr) {
+          zone.motion_binary_sensor->publish_zone_state(triggered | triggered_alarmed, bypassed);
+        }
+        if (zone.bypass_binary_sensor != nullptr) {
+          zone.bypass_binary_sensor->publish_state(bypassed);
+        }
+
+        if (triggered) {
+          ESP_LOGD(TAG, "Zone %d active", zone.zone);
+          if (this->armed_state_ != nullptr && this->armed_state_->state != "arming") {
+            this->armed_state_->publish_state("disarmed");  // Assume disarmed if motion detected in this byte
+          }
+          if (this->alarm_control_panel_ != nullptr &&
+              this->alarm_control_panel_->get_state() != alarm_control_panel::ACP_STATE_ARMING) {
+            this->alarm_control_panel_->publish_state(alarm_control_panel::ACP_STATE_DISARMED);
+          }
+          clear = false;
+        }
+        if (triggered_alarmed) {
+          if (this->armed_state_ != nullptr) {
+            this->armed_state_->publish_state("pending");
+          }
+          if (this->alarm_control_panel_ != nullptr) {
+            this->alarm_control_panel_->publish_state(alarm_control_panel::ACP_STATE_PENDING);
+          }
+          ESP_LOGD(TAG, "Alarm pending from zone %d", zone.zone);
+          clear = false;
+        }
+      }
+      if (clear) {
+        ESP_LOGD(TAG, "All zones clear");
+      }
+      break;
     }
-
-    uint8_t type;
-    std::vector<uint8_t> data;
-    {
-      InterruptLock lock;
-      type = this->store_.buffer2[0];
-      data.insert(data.begin(), this->store_.buffer2 + 1, this->store_.buffer2 + this->store_.data_length - 1);
-      memset(this->store_.buffer2, 0, BUFFER_LENGTH);
-      this->store_.data_length = 0;
+    case ARMED_STATE: {
+      if (data.size() < 2) {
+        ESP_LOGW(TAG, "Armed state too short, discarding");
+        break;
+      }
+      if (data[0] == 0x00 && data[1] == 0x01) {
+        ESP_LOGD(TAG, "Arming [%02x.%s]", type, hex_pretty(data).c_str());
+        this->publish_armed_state_("arming", alarm_control_panel::ACP_STATE_ARMING);
+      } else if (data[0] == 0x01 && data[1] == 0x00) {
+        ESP_LOGD(TAG, "Armed Away [%02x.%s]", type, hex_pretty(data).c_str());
+        this->publish_armed_state_("armed_away", alarm_control_panel::ACP_STATE_ARMED_AWAY);
+      } else if (data[0] == 0x00 && data[1] == 0x00) {
+        ESP_LOGD(TAG, "Disarmed [%02x.%s]", type, hex_pretty(data).c_str());
+        this->publish_armed_state_("disarmed", alarm_control_panel::ACP_STATE_DISARMED);
+      } else {
+        ESP_LOGI(TAG, "Armed state unknown [%02x.%s]", type, hex_pretty(data).c_str());
+      }
+      break;
     }
-
-    ESP_LOGD(TAG, "Received data: [%02x.%s]", type, hex_pretty(data).c_str());
-
-    switch (type) {
-      case OUTPUT_STATE:
-        if (data.size() < 1) {
-          ESP_LOGW(TAG, "Output state too short, discarding");
-          break;
-        }
-        ESP_LOGD(TAG, "Output state [%s]", hex_pretty(data).c_str());
-        for (CrowAlarmPanelOutput output : this->outputs_) {
-          bool on = ((data[0] >> (output.number - 1)) & 0x01);
-          if (output.binary_sensor != nullptr) {
-            output.binary_sensor->publish_state(on);
-          }
-          if (output.the_switch != nullptr) {
-            output.the_switch->publish_state(on);
-          }
-        }
-        break;
-      case ZONE_STATE: {
-        if (data.size() < 6) {
-          ESP_LOGW(TAG, "Zone state invalid length, discarding");
-          return;
-        }
-        ESP_LOGD(TAG, "Zone state received [%s]", hex_pretty(data).c_str());
-        bool clear = true;
-        for (CrowAlarmPanelZone zone : this->zones_) {
-          bool triggered = ((data[1] >> (zone.zone - 1)) & 0x01);
-          bool triggered_alarmed = ((data[2] >> (zone.zone - 1)) & 0x01);
-          bool bypassed = ((data[3] >> (zone.zone - 1)) & 0x01);
-
-          if (zone.motion_binary_sensor != nullptr) {
-            zone.motion_binary_sensor->publish_zone_state(triggered | triggered_alarmed, bypassed);
-          }
-          if (zone.bypass_binary_sensor != nullptr) {
-            zone.bypass_binary_sensor->publish_state(bypassed);
-          }
-
-          if (triggered) {
-            ESP_LOGD(TAG, "Zone %d active", zone.zone);
-            if (this->armed_state_ != nullptr && this->armed_state_->state != "arming") {
-              this->armed_state_->publish_state("disarmed");  // Assume disarmed if motion detected in this byte
-            }
-            if (this->alarm_control_panel_ != nullptr &&
-                this->alarm_control_panel_->get_state() != alarm_control_panel::ACP_STATE_ARMING) {
-              this->alarm_control_panel_->publish_state(alarm_control_panel::ACP_STATE_DISARMED);
-            }
-            clear = false;
-          }
-          if (triggered_alarmed) {
-            if (this->armed_state_ != nullptr) {
-              this->armed_state_->publish_state("pending");
-            }
-            if (this->alarm_control_panel_ != nullptr) {
-              this->alarm_control_panel_->publish_state(alarm_control_panel::ACP_STATE_PENDING);
-            }
-            ESP_LOGD(TAG, "Alarm pending from zone %d", zone.zone);
-            clear = false;
-          }
-        }
-        if (clear) {
-          ESP_LOGD(TAG, "All zones clear");
-        }
+    case PANEL_STATUS: {
+      if (data.size() < 3) {
         break;
       }
-      case ARMED_STATE: {
-        if (armed_state_ != nullptr) {
-          if (data[0] == 0x00 && data[1] == 0x01) {
-            this->armed_state_->publish_state("arming");
-            ESP_LOGD(TAG, "Arming [%02x.%s]", type, hex_pretty(data).c_str());
-            if (this->alarm_control_panel_ != nullptr) {
-              this->alarm_control_panel_->publish_state(alarm_control_panel::ACP_STATE_ARMING);
-            }
-          } else if (data[0] == 0x01 && data[1] == 0x00) {
-            this->armed_state_->publish_state("armed_away");
-            ESP_LOGD(TAG, "Armed Away [%02x.%s]", type, hex_pretty(data).c_str());
-            if (this->alarm_control_panel_ != nullptr) {
-              this->alarm_control_panel_->publish_state(alarm_control_panel::ACP_STATE_ARMED_AWAY);
-            }
-          } else if (data[0] == 0x00 && data[1] == 0x00) {
-            this->armed_state_->publish_state("disarmed");
-            ESP_LOGD(TAG, "Disarmed [%02x.%s]", type, hex_pretty(data).c_str());
-            if (this->alarm_control_panel_ != nullptr) {
-              this->alarm_control_panel_->publish_state(alarm_control_panel::ACP_STATE_DISARMED);
-            }
-          } else {
-            ESP_LOGD(TAG, "Armed state unknown [%02x.%s]", type, hex_pretty(data).c_str());
-          }
+      if (this->panel_ready_ != nullptr) {
+        uint8_t b = data[2];
+        if (b == 0xC1 || b == 0xC0 || b == 0x60) {
+          this->panel_ready_->publish_state(b == 0xC1);
         }
-        break;
       }
-      case PANEL_STATUS: {
-        if (data.size() < 3) {
-          break;
-        }
-        if (this->panel_ready_ != nullptr) {
-          uint8_t b = data[2];
-          if (b == 0xC1 || b == 0xC0 || b == 0x60) {
-            this->panel_ready_->publish_state(b == 0xC1);
+      if (data[0] == 0x00) {
+        // byte1 is a bitfield: bit1 = AC mains fail, bit0 = battery low.
+        // 0x00 AC ok, 0x02 AC lost (battery fine), 0x03 AC lost + battery low,
+        // 0x01 AC back but battery still low (seen briefly on restore, also a failing battery).
+        const uint8_t b1 = data[1];
+        if (b1 <= 0x03) {
+          if (this->mains_power_ != nullptr) {
+            this->mains_power_->publish_state((b1 & 0x02) != 0);
           }
-        }
-        if (data[0] == 0x00) {
-          // byte1 is a bitfield: bit1 = AC mains fail, bit0 = battery low.
-          // 0x00 AC ok, 0x02 AC lost (battery fine), 0x03 AC lost + battery low,
-          // 0x01 AC back but battery still low (seen briefly on restore, also a failing battery).
-          const uint8_t b1 = data[1];
-          if (b1 <= 0x03) {
-            if (this->mains_power_ != nullptr) {
-              this->mains_power_->publish_state((b1 & 0x02) != 0);
-            }
-            if (this->battery_state_ != nullptr) {
-              this->battery_state_->publish_state((b1 & 0x01) != 0);
-            }
-          } else {
-            ESP_LOGD(TAG, "Panel status (0x10) unknown power byte 0x%02X [%s]", b1, hex_pretty(data).c_str());
+          if (this->battery_state_ != nullptr) {
+            this->battery_state_->publish_state((b1 & 0x01) != 0);
           }
-        }
-        break;
-      }
-      case PANEL_INFO: {
-        if (this->hardware_version_ == nullptr && this->firmware_version_ == nullptr) {
-          break;
-        }
-        const bool frame_valid = panel_info_frame_valid_(data);
-        if (data.size() < 5) {
-          ESP_LOGW(TAG, "Panel info (0x23) too short for HW/FW");
-        } else if (!frame_valid) {
-          ESP_LOGW(TAG, "Panel info (0x23) ignored (bad tail): [%s]", hex_pretty(data).c_str());
         } else {
-          int main = (int) ((uint16_t(data[1]) << 8) | data[2]);
-          int s1 = data[3];
-          int s2 = data[4];
-          if (!panel_info_values_sane_(main, s1, s2)) {
-            ESP_LOGW(TAG, "Panel info (0x23) ignored (out of range): hw=%d fw=%d.%d [%s]", main, s1, s2,
-                     hex_pretty(data).c_str());
-          } else {
-            if (this->hardware_version_ != nullptr) {
-              char hw[16];
-              snprintf(hw, sizeof(hw), "v%d", main);
-              this->publish_text_sensor_if_changed_(this->hardware_version_, &this->last_hardware_state_, hw);
-            }
-            if (this->firmware_version_ != nullptr) {
-              char fw[16];
-              snprintf(fw, sizeof(fw), "v%d.%d", s1, s2);
-              this->publish_text_sensor_if_changed_(this->firmware_version_, &this->last_firmware_state_, fw);
-            }
-          }
+          ESP_LOGD(TAG, "Panel status (0x10) unknown power byte 0x%02X [%s]", b1, hex_pretty(data).c_str());
         }
-        ESP_LOGD(TAG, "Panel info (0x23) [%s]", hex_pretty(data).c_str());
+      }
+      break;
+    }
+    case PANEL_INFO: {
+      if (this->hardware_version_ == nullptr && this->firmware_version_ == nullptr) {
         break;
       }
-      case KEYPRESS: {
-        if (data.size() < 2) {
-          ESP_LOGW(TAG, "Keypress too short, discarding");
-          break;
-        }
-        uint8_t key = data[1];
-        if (key >= sizeof(KEYS) / sizeof(KEYS[0])) {
-          ESP_LOGW(TAG, "Unknown key index %d, discarding", key);
-          break;
-        }
-        CrowAlarmPanelKeypad keypad = this->find_keypad_(data[0]);
-        ESP_LOGD(TAG, "Key %s (%d) pressed on %s [%02x.%s]", KEYS[key], key, keypad.name.c_str(), type,
-                 hex_pretty(data).c_str());
-        break;
-      }
-      case LCD_CONTENT: {
-        if (data.size() < 7) {
-          ESP_LOGW(TAG, "LCD content (0x54) too short, discarding");
-          break;
-        }
-        ESP_LOGV(TAG, "LCD 0x54 %s", hex_pretty(data).c_str());
-        break;
-      }
-      case RESPONSE_TIME:
-        if (data.size() < 3) {
-          ESP_LOGW(TAG, "Response time too short, discarding");
-          break;
-        }
-        ESP_LOGD(TAG, "Current time setting received [%d]", (data[1] << 8) | data[2]);
-        break;
-      case KEYPAD_COMMAND: {
-        if (data.empty()) {
-          ESP_LOGW(TAG, "Keypad command too short, discarding");
-          break;
-        }
-        CrowAlarmPanelKeypad keypad = this->find_keypad_(data[0]);
-        ESP_LOGD(TAG, "%s command [%02x.%s]", keypad.name.c_str(), type, hex_pretty(data).c_str());
-        break;
-      }
-      case KEYPAD_STATE: {
-        if (data.size() < 2) {
-          ESP_LOGW(TAG, "Keypad state too short, discarding");
-          break;
-        }
-        CrowAlarmPanelKeypad keypad = this->find_keypad_(data[0]);
-        if (data[1] == 00) {
-          ESP_LOGD(TAG, "%s in normal state [%02x.%s]", keypad.name.c_str(), type, hex_pretty(data).c_str());
-        } else if (data[1] == 02) {
-          ESP_LOGD(TAG, "%s in installer mode [%02x.%s]", keypad.name.c_str(), type, hex_pretty(data).c_str());
-        } else if (data[1] == 03) {
-          if (data.size() < 3) {
-            ESP_LOGW(TAG, "Keypad programming state too short, discarding");
-            break;
-          }
-          ESP_LOGD(TAG, "%s programming %d [%02x.%s]", keypad.name.c_str(), data[2], type,
+      const bool frame_valid = panel_info_frame_valid_(data);
+      if (data.size() < 5) {
+        ESP_LOGW(TAG, "Panel info (0x23) too short for HW/FW");
+      } else if (!frame_valid) {
+        ESP_LOGW(TAG, "Panel info (0x23) ignored (bad tail): [%s]", hex_pretty(data).c_str());
+      } else {
+        int main = (int) ((uint16_t(data[1]) << 8) | data[2]);
+        int s1 = data[3];
+        int s2 = data[4];
+        if (!panel_info_values_sane_(main, s1, s2)) {
+          ESP_LOGW(TAG, "Panel info (0x23) ignored (out of range): hw=%d fw=%d.%d [%s]", main, s1, s2,
                    hex_pretty(data).c_str());
         } else {
-          ESP_LOGD(TAG, "%s state unknown [%02x.%s]", keypad.name.c_str(), type, hex_pretty(data).c_str());
+          if (this->hardware_version_ != nullptr) {
+            char hw[16];
+            snprintf(hw, sizeof(hw), "v%d", main);
+            this->publish_text_sensor_if_changed_(this->hardware_version_, &this->last_hardware_state_, hw);
+          }
+          if (this->firmware_version_ != nullptr) {
+            char fw[16];
+            snprintf(fw, sizeof(fw), "v%d.%d", s1, s2);
+            this->publish_text_sensor_if_changed_(this->firmware_version_, &this->last_firmware_state_, fw);
+          }
         }
-        break;
       }
-      case SETTING_VALUE: {
-        if (data.size() < 5) {
-          ESP_LOGW(TAG, "Setting value too short, discarding");
-          break;
-        }
-        ESP_LOGD(TAG, "Address %d-%d has options: %s [%02x.%s]", data[3], data[4], binary_indices(data[2]).c_str(),
-                 type, hex_pretty(data).c_str());
-        break;
-      }
-      case SETTING_VALUE2: {
-        if (data.size() < 4) {
-          ESP_LOGW(TAG, "Setting value 2 too short, discarding");
-          break;
-        }
-        // CrowAlarmPanelKeypad keypad = this->find_keypad_(data[0]);
-        ESP_LOGD(TAG, "Address %d-%d has value %d [%02x.%s]", data[2], data[3], data[1], type,
-                 hex_pretty(data).c_str());
-        break;
-      }
-      case SETTING_VALUE3: {
-        if (data.size() < 5) {
-          ESP_LOGW(TAG, "Setting value 3 too short, discarding");
-          break;
-        }
-        // CrowAlarmPanelKeypad keypad = this->find_keypad_(data[0]);
-        ESP_LOGD(TAG, "Address %d-%d has value %d [%02x.%s]", data[3], data[4], (data[1] << 8) | data[2], type,
-                 hex_pretty(data).c_str());
-        break;
-      }
-      case MEMORY_EVENT: {
-        if (data.size() < 2) {
-          ESP_LOGW(TAG, "Memory event too short, discarding");
-          break;
-        }
-        // CrowAlarmPanelKeypad keypad = this->find_keypad_(data[0]);
-        // Slot byte: event# = slot (0xC8 = #200). Byte 2 = event code (6E/6F AC fail/restore,
-        // 4E/4F battery low/ok, 2B armed by button, 5C opened by user — partial).
-        ESP_LOGD(TAG, "Memory event slot 0x%02X code 0x%02X [%s]", data[1], data.size() > 2 ? data[2] : 0,
-                 hex_pretty(data).c_str());
-        break;
-      }
-      default:
-        ESP_LOGD(TAG, "Unknown [%02x.%s]", type, hex_pretty(data).c_str());
-        break;
+      ESP_LOGD(TAG, "Panel info (0x23) [%s]", hex_pretty(data).c_str());
+      break;
     }
-    this->on_message_trigger_->trigger(type, data);
+    case KEYPRESS: {
+      if (data.size() < 2) {
+        ESP_LOGW(TAG, "Keypress too short, discarding");
+        break;
+      }
+      CrowAlarmPanelKeypad keypad = this->find_keypad_(data[0]);
+      ESP_LOGD(TAG, "Key %s pressed on %s", key_name(data[1]).c_str(), keypad.name.c_str());
+      break;
+    }
+    case LCD_CONTENT: {
+      if (data.size() < 7) {
+        ESP_LOGW(TAG, "LCD content (0x54) too short, discarding");
+        break;
+      }
+      ESP_LOGV(TAG, "LCD 0x54 %s", hex_pretty(data).c_str());
+      break;
+    }
+    case RESPONSE_TIME:
+      if (data.size() < 3) {
+        ESP_LOGW(TAG, "Response time too short, discarding");
+        break;
+      }
+      ESP_LOGD(TAG, "Current time setting received [%d]", (data[1] << 8) | data[2]);
+      break;
+    case KEYPAD_COMMAND: {
+      if (data.empty()) {
+        ESP_LOGW(TAG, "Keypad command too short, discarding");
+        break;
+      }
+      CrowAlarmPanelKeypad keypad = this->find_keypad_(data[0]);
+      ESP_LOGD(TAG, "%s command [%02x.%s]", keypad.name.c_str(), type, hex_pretty(data).c_str());
+      break;
+    }
+    case KEYPAD_STATE: {
+      if (data.size() < 2) {
+        ESP_LOGW(TAG, "Keypad state too short, discarding");
+        break;
+      }
+      CrowAlarmPanelKeypad keypad = this->find_keypad_(data[0]);
+      if (data[1] == 00) {
+        ESP_LOGD(TAG, "%s in normal state [%02x.%s]", keypad.name.c_str(), type, hex_pretty(data).c_str());
+      } else if (data[1] == 02) {
+        ESP_LOGD(TAG, "%s in installer mode [%02x.%s]", keypad.name.c_str(), type, hex_pretty(data).c_str());
+      } else if (data[1] == 03) {
+        if (data.size() < 3) {
+          ESP_LOGW(TAG, "Keypad programming state too short, discarding");
+          break;
+        }
+        ESP_LOGD(TAG, "%s programming %d [%02x.%s]", keypad.name.c_str(), data[2], type,
+                 hex_pretty(data).c_str());
+      } else {
+        ESP_LOGD(TAG, "%s state unknown [%02x.%s]", keypad.name.c_str(), type, hex_pretty(data).c_str());
+      }
+      break;
+    }
+    case SETTING_VALUE: {
+      if (data.size() < 5) {
+        ESP_LOGW(TAG, "Setting value too short, discarding");
+        break;
+      }
+      ESP_LOGD(TAG, "Address %d-%d has options: %s [%02x.%s]", data[3], data[4], binary_indices(data[2]).c_str(),
+               type, hex_pretty(data).c_str());
+      break;
+    }
+    case SETTING_VALUE2: {
+      if (data.size() < 4) {
+        ESP_LOGW(TAG, "Setting value 2 too short, discarding");
+        break;
+      }
+      // CrowAlarmPanelKeypad keypad = this->find_keypad_(data[0]);
+      ESP_LOGD(TAG, "Address %d-%d has value %d [%02x.%s]", data[2], data[3], data[1], type,
+               hex_pretty(data).c_str());
+      break;
+    }
+    case SETTING_VALUE3: {
+      if (data.size() < 5) {
+        ESP_LOGW(TAG, "Setting value 3 too short, discarding");
+        break;
+      }
+      // CrowAlarmPanelKeypad keypad = this->find_keypad_(data[0]);
+      ESP_LOGD(TAG, "Address %d-%d has value %d [%02x.%s]", data[3], data[4], (data[1] << 8) | data[2], type,
+               hex_pretty(data).c_str());
+      break;
+    }
+    case MEMORY_EVENT: {
+      if (data.size() < 2) {
+        ESP_LOGW(TAG, "Memory event too short, discarding");
+        break;
+      }
+      // CrowAlarmPanelKeypad keypad = this->find_keypad_(data[0]);
+      // Slot byte: event# = slot (0xC8 = #200). Byte 2 = event code (6E/6F AC fail/restore,
+      // 4E/4F battery low/ok, 2B armed by button, 5C opened by user — partial).
+      ESP_LOGD(TAG, "Memory event slot 0x%02X code 0x%02X [%s]", data[1], data.size() > 2 ? data[2] : 0,
+               hex_pretty(data).c_str());
+      break;
+    }
+    default:
+      ESP_LOGD(TAG, "Unknown [%02x.%s]", type, hex_pretty(data).c_str());
+      break;
+  }
+  this->on_message_trigger_->trigger(type, data);
+}
+
+void CrowAlarmPanel::loop() {
+  // Drain every finished frame (several can arrive between two loop() calls).
+  for (uint8_t n = 0; n < CrowAlarmPanelStore::FRAME_QUEUE_SIZE; n++) {
+    uint8_t frame[BUFFER_LENGTH];
+    uint8_t len;
+    {
+      InterruptLock lock;
+      const uint8_t tail = this->store_.frame_tail_;
+      if (tail == this->store_.frame_head_) {
+        break;
+      }
+      len = this->store_.frame_lengths_[tail];
+      memcpy(frame, this->store_.frames_[tail], len);
+      this->store_.frame_tail_ = (uint8_t) ((tail + 1) % CrowAlarmPanelStore::FRAME_QUEUE_SIZE);
+    }
+    if (len < 2) {
+      ESP_LOGW(TAG, "Discarding short frame (%d bytes)", len);
+      continue;
+    }
+    // Last byte is the closing 0x7E flag.
+    this->handle_frame_(frame[0], std::vector<uint8_t>(frame + 1, frame + len - 1));
+  }
+  const uint32_t dropped = this->store_.frames_dropped_;
+  if (dropped != this->frames_dropped_logged_) {
+    ESP_LOGW(TAG, "Dropped %u bus frame(s): loop fell behind", (unsigned) (dropped - this->frames_dropped_logged_));
+    this->frames_dropped_logged_ = dropped;
   }
 
   // Send queued keypresses without blocking the caller that enqueued them
@@ -492,7 +510,7 @@ void CrowAlarmPanel::loop() {
     if (now_ms - this->last_keypress_sent_ms_ >= 500) {
       uint8_t key = this->keypress_queue_.front();
       this->keypress_queue_.erase(this->keypress_queue_.begin());
-      ESP_LOGD(TAG, "Sending queued keypress: %s (%d)", KEYS[key], key);
+      ESP_LOGD(TAG, "Sending queued keypress: %s", key_name(key).c_str());
       this->keypress(key);
       this->last_keypress_sent_ms_ = now_ms;
       
@@ -623,40 +641,50 @@ void IRAM_ATTR CrowAlarmPanel::send_packet_blocking_(const std::vector<uint8_t> 
   this->store_.last_transmission_time_ = millis();
 }
 
-void CrowAlarmPanel::arm_away() {
+bool CrowAlarmPanel::arm_away() {
   if (this->arm_in_progress_) {
     ESP_LOGW(TAG, "Arm operation already in progress, ignoring new arm request");
-    return;
+    return false;
   }
   
   ESP_LOGD(TAG, "Arm away");
   this->arm_in_progress_ = true;
   this->arm_started_ms_ = millis();
   this->keypress(KEY_ARM);
+  return true;
 }
 
-void CrowAlarmPanel::arm_stay() {
+bool CrowAlarmPanel::arm_stay() {
   if (this->arm_in_progress_) {
     ESP_LOGW(TAG, "Arm operation already in progress, ignoring new arm request");
-    return;
+    return false;
   }
   
   ESP_LOGD(TAG, "Arm stay");
   this->arm_in_progress_ = true;
   this->arm_started_ms_ = millis();
   this->keypress(KEY_STAY);
+  return true;
 }
 
-void CrowAlarmPanel::disarm(const std::string &code) {
+bool CrowAlarmPanel::disarm(const std::string &code) {
+  bool has_digit = false;
+  for (char ch : code) {
+    has_digit |= (ch >= '0' && ch <= '9');
+  }
+  if (!has_digit) {
+    ESP_LOGW(TAG, "Cannot disarm - no code");
+    return false;
+  }
   if (!this->is_armed()) {
     ESP_LOGW(TAG, "Cannot disarm - alarm is not armed (current state: %s)", 
              this->armed_state_ ? this->armed_state_->state.c_str() : "unknown");
-    return;
+    return false;
   }
   
   if (this->disarm_in_progress_) {
     ESP_LOGW(TAG, "Disarm already in progress, ignoring new disarm request");
-    return;
+    return false;
   }
   
   ESP_LOGD(TAG, "Disarm with code (queued)");
@@ -668,6 +696,7 @@ void CrowAlarmPanel::disarm(const std::string &code) {
     }
   }
   this->keypress_queue_.push_back(KEY_ENTER);
+  return true;
 }
 
 void CrowAlarmPanel::set_output(uint8_t output, bool state) {}
@@ -682,23 +711,27 @@ void CrowAlarmPanel::send_packet(uint8_t type, const std::vector<uint8_t> &data)
   packet.push_back(BOUNDARY);                // End boundary
   packet.push_back(PACKET_COMPLETE_MARKER);  // Explicit end marker
 
-  // Check if bus is idle
+  // Wait (bounded) for the bus to go idle; never block forever if the bus is stuck or unplugged.
+  const uint32_t wait_start = millis();
   while (!this->is_bus_idle_()) {
-    ESP_LOGI(TAG, "Waiting for bus to become idle before sending packet...");
-    delay(10); // Each packet takes around 30ms to fully send
+    if (millis() - wait_start > 500) {
+      ESP_LOGW(TAG, "Bus not idle after 500 ms, packet not sent");
+      return;
+    }
+    delay(10);  // Each packet takes around 30ms to fully send
     yield();
   }
 
-  ESP_LOGI(TAG, "Sending packet: [%s]", hex_pretty(packet).c_str());
+  ESP_LOGD(TAG, "Sending packet type %02x", type);
 
   // Send it (blocks until complete)
   this->send_packet_blocking_(packet);
 
-  ESP_LOGI(TAG, "Packet sent");
+  ESP_LOGD(TAG, "Packet sent");
 }
 
 void CrowAlarmPanel::keypress(uint8_t key) {
-  ESP_LOGD(TAG, "Keypress: %s (%d)", KEYS[key], key);
+  ESP_LOGD(TAG, "Keypress: %s", key_name(key).c_str());
   std::vector<uint8_t> data = {key};
   this->send_packet(KEYPRESS, data);
 }
@@ -712,5 +745,14 @@ bool CrowAlarmPanel::is_armed() const {
   }
   return false;
 }
+void CrowAlarmPanel::publish_armed_state_(const char *text, alarm_control_panel::AlarmControlPanelState acp_state) {
+  if (this->armed_state_ != nullptr) {
+    this->armed_state_->publish_state(text);
+  }
+  if (this->alarm_control_panel_ != nullptr) {
+    this->alarm_control_panel_->publish_state(acp_state);
+  }
+}
+
 }  // namespace crow_alarm_panel
 }  // namespace esphome

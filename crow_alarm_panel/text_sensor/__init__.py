@@ -1,29 +1,22 @@
 import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome.components import text_sensor
-from esphome.const import CONF_ID, CONF_TYPE
+from esphome.const import CONF_TYPE
 from .. import CrowAlarmPanel, CONF_CROW_ALARM_PANEL_ID
 
 DEPENDENCIES = ["crow_alarm_panel"]
-
-text_sensor_ns = cg.esphome_ns.namespace("text_sensor")
-TextSensor = text_sensor_ns.class_("TextSensor", cg.EntityBase)
 
 CONF_ARMED_STATE = "armed_state"
 
 CONFIG_SCHEMA = text_sensor.text_sensor_schema().extend(
     {
-        cv.GenerateID(): cv.declare_id(TextSensor),
         cv.GenerateID(CONF_CROW_ALARM_PANEL_ID): cv.use_id(CrowAlarmPanel),
         cv.Required(CONF_TYPE): cv.one_of(CONF_ARMED_STATE, lower=True),
     }
-).extend(cv.COMPONENT_SCHEMA)
+)
 
 
-def to_code(config):
-    paren = yield cg.get_variable(config[CONF_CROW_ALARM_PANEL_ID])
-    var = cg.new_Pvariable(config[CONF_ID])
-
-    yield text_sensor.register_text_sensor(var, config)
-
+async def to_code(config):
+    paren = await cg.get_variable(config[CONF_CROW_ALARM_PANEL_ID])
+    var = await text_sensor.new_text_sensor(config)
     cg.add(paren.register_armed_state(var))

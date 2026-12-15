@@ -74,6 +74,8 @@ static const uint8_t KEY_STAY = 0x0E; // Untested
 static const uint8_t KEY_ARM = 0x0D;
 
 static const uint8_t BUFFER_LENGTH = 20;
+static const uint8_t MAX_ZONES = 8;    // 0x12 masks are one byte each
+static const uint8_t MAX_OUTPUTS = 8;  // 0x50 mask is one byte
 
 static const char *KEYS[18] = {"0", "1",     "2",      "3",       "4",   "5",    "6",      "7",       "8",
                                "9", "PANIC", "MEMORY", "CONTROL", "ARM", "STAY", "BYPASS", "PROGRAM", "ENTER"};
@@ -99,16 +101,22 @@ class CrowAlarmPanelStore {
   void setup(InternalGPIOPin *clock_pin, InternalGPIOPin *data_pin);
   static void interrupt(CrowAlarmPanelStore *arg);
 
-  uint8_t buffer[BUFFER_LENGTH];
-  uint8_t buffer2[BUFFER_LENGTH];
-  uint8_t data_length{0};
+  static const uint8_t FRAME_QUEUE_SIZE = 8;  // frames often arrive back to back (e.g. 0x54 then 0x23)
 
-  bool data{false};
-  uint32_t last_clock_time_{0};             // Track last clock edge
-  uint32_t last_transmission_time_{0};      // Track last TX completion
+  uint8_t buffer[BUFFER_LENGTH];
+  // Single-producer (ISR) / single-consumer (loop) ring of finished frames.
+  uint8_t frames_[FRAME_QUEUE_SIZE][BUFFER_LENGTH];
+  uint8_t frame_lengths_[FRAME_QUEUE_SIZE];
+  volatile uint8_t frame_head_{0};  // written by ISR
+  volatile uint8_t frame_tail_{0};  // written by loop
+  volatile uint32_t frames_dropped_{0};
+
+  volatile bool data{false};
+  volatile uint32_t last_clock_time_{0};    // Track last clock edge
+  volatile uint32_t last_transmission_time_{0};  // Track last TX completion
   uint32_t prev_falling_edge_time_us_{0};   // Track last falling edge for glitch filtering
 
-  bool inside_{false};
+  volatile bool inside_{false};
 
  protected:
   ISRInternalGPIOPin clock_pin_;
@@ -227,9 +235,10 @@ class CrowAlarmPanel : public Component {
   }
   void register_alarm_control_panel(alarm_control_panel::AlarmControlPanel *acp) { this->alarm_control_panel_ = acp; }
 
-  void arm_away();
-  void arm_stay();
-  void disarm(const std::string &code);
+  /// Return true when the request was accepted (queued/sent), false when refused.
+  bool arm_away();
+  bool arm_stay();
+  bool disarm(const std::string &code);
   bool is_disarm_in_progress() const { return this->disarm_in_progress_; }
   bool is_arm_in_progress() const { return this->arm_in_progress_; }
   bool is_armed() const;
@@ -241,6 +250,8 @@ class CrowAlarmPanel : public Component {
   void keypress(uint8_t key);
 
  protected:
+  void handle_frame_(uint8_t type, const std::vector<uint8_t> &data);
+  void publish_armed_state_(const char *text, alarm_control_panel::AlarmControlPanelState acp_state);
   void publish_text_sensor_if_changed_(text_sensor::TextSensor *sensor, std::string *last_state, const std::string &state);
   void update_panel_bus_connected_();
   CrowAlarmPanelKeypad find_keypad_(uint8_t address);
@@ -257,21 +268,22 @@ class CrowAlarmPanel : public Component {
   uint32_t arm_started_ms_{0};
 
   CrowAlarmPanelStore store_;
-  InternalGPIOPin *clock_pin_;
-  InternalGPIOPin *data_pin_;
-  uint8_t keypad_address_;
-  text_sensor::TextSensor *armed_state_;
-  binary_sensor::BinarySensor *panel_ready_;
+  InternalGPIOPin *clock_pin_{nullptr};
+  InternalGPIOPin *data_pin_{nullptr};
+  uint8_t keypad_address_{0};
+  uint32_t frames_dropped_logged_{0};
+  text_sensor::TextSensor *armed_state_{nullptr};
+  binary_sensor::BinarySensor *panel_ready_{nullptr};
   binary_sensor::BinarySensor *mains_power_{nullptr};
   binary_sensor::BinarySensor *battery_state_{nullptr};
   binary_sensor::BinarySensor *panel_bus_connected_{nullptr};
   bool panel_bus_connected_published_{false};
   bool panel_bus_connected_known_{false};
-  text_sensor::TextSensor *hardware_version_;
-  text_sensor::TextSensor *firmware_version_;
+  text_sensor::TextSensor *hardware_version_{nullptr};
+  text_sensor::TextSensor *firmware_version_{nullptr};
   std::string last_hardware_state_;
   std::string last_firmware_state_;
-  alarm_control_panel::AlarmControlPanel *alarm_control_panel_;
+  alarm_control_panel::AlarmControlPanel *alarm_control_panel_{nullptr};
   Trigger<uint8_t, std::vector<uint8_t>> *on_message_trigger_{new Trigger<uint8_t, std::vector<uint8_t>>()};
 
   std::vector<CrowAlarmPanelZone> zones_;
@@ -296,7 +308,7 @@ class CrowAlarmControlPanel : public alarm_control_panel::AlarmControlPanel, pub
  protected:
   void control(const alarm_control_panel::AlarmControlPanelCall &call) override;
 
-  CrowAlarmPanel *parent_;
+  CrowAlarmPanel *parent_{nullptr};
   std::string code_;
   bool requires_code_{true};
   bool requires_code_to_arm_{false};

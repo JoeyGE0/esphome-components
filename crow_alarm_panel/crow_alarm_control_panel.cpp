@@ -26,34 +26,37 @@ void CrowAlarmControlPanel::control(const alarm_control_panel::AlarmControlPanel
         this->status_momentary_warning("Code required to arm", 2000);
         return;
       }
-      this->parent_->arm_away();
-      this->publish_state(alarm_control_panel::ACP_STATE_ARMING);
+      if (this->parent_->arm_away()) {
+        this->publish_state(alarm_control_panel::ACP_STATE_ARMING);
+      }
       break;
     case alarm_control_panel::ACP_STATE_ARMED_HOME:
       if (this->requires_code_to_arm_ && !call.get_code().has_value() && this->code_.empty()) {
         this->status_momentary_warning("Code required to arm", 2000);
         return;
       }
-      this->parent_->arm_stay();
-      this->publish_state(alarm_control_panel::ACP_STATE_ARMING);
+      if (this->parent_->arm_stay()) {
+        this->publish_state(alarm_control_panel::ACP_STATE_ARMING);
+      }
       break;
     case alarm_control_panel::ACP_STATE_DISARMED: {
-      std::string code = this->code_;
-      if (call.get_code().has_value()) {
+      // With requires_code the caller must supply the code (the panel checks it);
+      // the configured code is only a fallback when requires_code is false.
+      std::string code;
+      if (call.get_code().has_value() && !call.get_code().value().empty()) {
         code = call.get_code().value();
+      } else if (!this->requires_code_) {
+        code = this->code_;
       }
       if (code.empty()) {
         this->status_momentary_warning("Code required to disarm", 2000);
         return;
       }
-      this->parent_->disarm(code);
-      this->publish_state(alarm_control_panel::ACP_STATE_DISARMING);
+      if (this->parent_->disarm(code)) {
+        this->publish_state(alarm_control_panel::ACP_STATE_DISARMING);
+      }
       break;
     }
-    case alarm_control_panel::ACP_STATE_TRIGGERED:
-    case alarm_control_panel::ACP_STATE_PENDING:
-      this->publish_state(*target_state);
-      break;
     default:
       ESP_LOGW(TAG_ACP, "Unsupported alarm control panel request");
       break;
