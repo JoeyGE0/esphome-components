@@ -587,15 +587,40 @@ bool CrowAlarmPanel::wait_for_clock_edge_(bool wait_for_state, uint32_t timeout_
 /**
  * @brief Send a packet over the Crow alarm panel bus, blocking until complete.
  */
-void IRAM_ATTR CrowAlarmPanel::send_packet_blocking_(const std::vector<uint8_t> &packet) {
-  InterruptLock lock;
+void CrowAlarmPanel::send_packet_blocking_(const std::vector<uint8_t> &packet) {
+  // No InterruptLock: holding interrupts off for the whole packet (40+ ms, up to
+  // 100 ms+ on timeouts) starves WiFi/the RTOS tick. Bits are ~830 us apart and we
+  // poll the clock, so short interrupts on this core do not disturb the timing.
+  // The RX interrupt keeps running and just hears our own frame.
 
-  // Convert bytes to bits (LSB first)
-  bool bits[200];
+  // Bytes to bits, LSB first. HDLC rule: between the 0x7E flags, after five 1s in a
+  // row insert a 0 (the panel removes it again). Flags themselves are sent as-is.
+  static const uint16_t MAX_BITS = 256;
+  bool bits[MAX_BITS];
   uint16_t bit_count = 0;
-  for (uint8_t byte : packet) {
+  uint8_t ones = 0;  // run of 1s since the last flag, counted across bytes
+  for (size_t b = 0; b < packet.size(); b++) {
+    const uint8_t byte = packet[b];
+    // packet = 7E, payload..., 7E, end marker: only the payload is stuffed.
+    const bool is_flag = (b == 0) || (b + 2 >= packet.size());
+    if (is_flag) {
+      ones = 0;
+    }
     for (uint8_t j = 0; j < 8; j++) {
-      bits[bit_count++] = (byte >> j) & 1;
+      if (bit_count >= MAX_BITS - 1) {
+        ESP_LOGW(TAG, "Packet too long to send");
+        return;
+      }
+      const bool bit = (byte >> j) & 1;
+      bits[bit_count++] = bit;
+      if (is_flag) {
+        continue;
+      }
+      ones = bit ? ones + 1 : 0;
+      if (ones == 5) {
+        bits[bit_count++] = false;  // stuffed 0
+        ones = 0;
+      }
     }
   }
 
