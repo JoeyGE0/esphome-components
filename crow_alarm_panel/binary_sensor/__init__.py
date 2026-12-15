@@ -3,6 +3,7 @@ import esphome.config_validation as cv
 from esphome.components import binary_sensor
 from esphome.core import ID
 from esphome.const import (
+    CONF_DEVICE_ID,
     CONF_ID,
     CONF_NAME,
     CONF_OUTPUT,
@@ -70,12 +71,14 @@ async def to_code(config):
             is_declaration=True,
             type=binary_sensor.BinarySensor,
         )
-        bypass_config = binary_sensor.binary_sensor_schema()(
-            {
-                CONF_ID: bypass_id,
-                CONF_NAME: _bypass_sensor_name(config),
-            }
-        )
+        bypass_body = {
+            CONF_ID: bypass_id,
+            CONF_NAME: _bypass_sensor_name(config),
+        }
+        # Put the bypass sensor on the same (sub-)device as its zone.
+        if CONF_DEVICE_ID in config:
+            bypass_body[CONF_DEVICE_ID] = config[CONF_DEVICE_ID]
+        bypass_config = binary_sensor.binary_sensor_schema()(bypass_body)
         bypass_var = await binary_sensor.new_binary_sensor(bypass_config)
         cg.add(paren.register_zone_bypass(bypass_var, config[CONF_ZONE]))
     elif type_ == CONF_BYPASS:
