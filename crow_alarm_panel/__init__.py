@@ -141,6 +141,15 @@ async def to_code(config):
     )
     cg.add(var.register_firmware_version(fw))
 
+    clock = await _register_diagnostic_text_sensor(
+        config, pid, "panel_clock_ts", "Panel clock", icon="mdi:calendar-clock"
+    )
+    cg.add(var.register_panel_clock(clock))
+    mem = await _register_diagnostic_text_sensor(
+        config, pid, "mem_display_ts", "Keypad MEM display", icon="mdi:text-box-outline"
+    )
+    cg.add(var.register_mem_display(mem))
+
     ready = await _register_diagnostic_binary_sensor(
         config,
         pid,
