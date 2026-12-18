@@ -134,6 +134,10 @@ class CrowAlarmPanelStore {
   uint8_t num_bits_{0};
   uint8_t boundary_buffer_{0};
   uint8_t ones_{0};  // consecutive 1 bits, for HDLC un-stuffing
+  // Consecutive 1 bits seen on the line (any frame state). HDLC idle = steady 1s, so a long run
+  // means nobody is sending. Same rule as the working Crow Runner interface (MadDoct): >= 10.
+  volatile uint8_t idle_ones_{0};
+  static const uint8_t IDLE_ONES_REQUIRED = 10;
 
  public:
   static const uint32_t BUS_IDLE_TIMEOUT_US = 5000;                // 5ms idle = bus free

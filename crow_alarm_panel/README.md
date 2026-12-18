@@ -216,7 +216,21 @@ data[1] = slot (event # = 200 + slot − `0xC8`), data[2] = code, data[3..7] = t
 | ARM / STAY | `0x0D` / `0x0E` (unconfirmed on Elite-S) |
 | PROGRAM / ENTER | `0x10` / `0x11` |
 | CHIME / MEM / CONTROL | `0x14` / `0x15` / `0x16` |
-| Unknown | `0x23` / `0x24` |
+| A / B (Crow LCD keypad) | probably `0x23` / `0x24` |
+| PANIC | `0x20` on Crow Runner (MadDoct), unconfirmed here |
+
+### Sending
+
+The ESP acts as a keypad: it sends `7E A1 <keypad addr> <key> 7E FE`. There is no known
+"direct command" on this bus — the panel only accepts keypresses from keypads; direct
+control is done by the panel's RS232 serial board with Crow's Upload/Download software
+(a separate, undocumented protocol). Before sending, the line must have shown at least
+10 idle `1` bits (HDLC idle), the same rule as the working Crow Runner interface
+[MadDoct/ESP-CrowAlarmInterface](https://github.com/MadDoct/ESP-CrowAlarmInterface),
+which uses the same `A1 00 <key>` frame.
+
+Outputs can be switched by keypresses too, if the installer enabled it for that output
+(P34E option 7 and P83E): hold CONTROL 2 s, press the output number, then ENTER.
 
 ## Development
 

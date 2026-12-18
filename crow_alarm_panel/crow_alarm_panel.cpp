@@ -116,6 +116,11 @@ void IRAM_ATTR HOT CrowAlarmPanelStore::interrupt(CrowAlarmPanelStore *arg) {
 
   // Handle receive mode
   bool data_bit = arg->data_pin_.digital_read();
+  if (!data_bit) {
+    arg->idle_ones_ = 0;
+  } else if (arg->idle_ones_ < 255) {
+    arg->idle_ones_ = arg->idle_ones_ + 1;
+  }
 
   if (!arg->data && data_bit)
     return;
@@ -623,6 +628,12 @@ bool CrowAlarmPanel::is_bus_idle_() {
   // Check if we're currently inside a message
   if (this->store_.inside_) {
     ESP_LOGV(TAG, "Bus not idle: inside message boundary");
+    return false;
+  }
+
+  // Line must have been steady 1s for a while (HDLC idle), not just high at this instant.
+  if (this->store_.idle_ones_ < CrowAlarmPanelStore::IDLE_ONES_REQUIRED) {
+    ESP_LOGV(TAG, "Bus not idle: only %u idle bits", (unsigned) this->store_.idle_ones_);
     return false;
   }
 
