@@ -98,13 +98,15 @@ text_sensor:
 |-------|------|
 | Disarmed / Armed away | Panel `0x11` frame (`00.00` / `01.00`) |
 | Arming | Panel `0x11` `00.01` (exit delay), or right after an arm request from HA |
-| Disarming | Right after a disarm request from HA |
+| Disarming | After a disarm request unless Triggered is still active |
 | Pending | A zone reports "alarmed" while armed (entry delay) |
-| Triggered | A `trigger_outputs` output is on while armed or pending; back to armed when it stops |
+| Triggered | A configured siren output is active while armed, in either report order |
 
 - The last disarmed/armed state is saved to flash and restored on boot (the panel only sends its arm state when it changes).
 - Zone activity never changes the arm state (PIRs move while armed Stay).
-- An arm/disarm request the panel never confirms goes back to the previous state after 20 s.
+- Away and Stay can retry twice, 350 ms apart, only if the bus was busy or synchronization failed before any bit went out. No attempt starts after 1.5 seconds. Partial sends and missing confirmations never cause an automatic resend.
+- The 20-second confirmation timeout discards any remaining keypad sequence and restores the most recent panel report. A genuine Arming report can outlast the request. Local cancellation cannot undo keys the physical panel has received.
+- A disarm request cancels a pending unsent arm. Physical keypad activity, missing clock or dropped frames cancel pending sends. Disarm keys are spaced 500 ms apart and expire if blocked for another 500 ms.
 - Armed Stay is not decoded yet: the `0x11` payload for Stay is logged as "Armed state unknown".
 
 ### One device per zone (sub-devices)
@@ -132,6 +134,13 @@ binary_sensor:
 Created without YAML: Panel hardware, Panel firmware, Panel ready, Mains power (problem class: ON = AC failed),
 Battery state (battery class: ON = low), Alarm bus connected. They stay unknown until the panel reports them.
 
+Two read-only text entities are also created automatically.
+
+- **Panel clock** displays weekday, day-month-year and time including seconds from the panel's own clock every 15 seconds. It follows the panel even if its date is incorrect. Invalid calendar or time values are discarded.
+- **Keypad MEM display** shows the most recent recognized MEM report. Current faults appear separately from historical events, which have a slot and an estimated time where available. The only confirmed fault-screen layouts are No current faults and AC-fuse-O/P Fail. Other layouts are marked unrecognized. The sensor shows MEM closed on exit.
+
+Both sensors wait for panel traffic. Neither sends keypad commands, reads arbitrary LCD text or changes the clock. Stale values are marked after a minute without a new report. Use the dedicated mains and battery sensors for ongoing power status.
+
 ### Buttons (optional)
 
 `type: arm_away`, `arm_stay`, `disarm` (with `code:`) send keypad keypresses. The alarm panel entity does the same, so most setups do not need them.
@@ -158,7 +167,7 @@ Connect your ESP32 to the alarm panel keypad bus:
 - Sending (arm/disarm keypresses) worked on the original author's panel but is untested on the Elite-S here.
 - The ESP shares keypad address 0 with the real keypad; a different address made the keypad reset (cause unknown).
 - Output switches are read-only; `set_output` is not implemented.
-- Armed Stay and the event-log time of day are not decoded.
+- Armed Stay remains undecoded. Historical timestamps are estimates. Some recorded LCD labels disagree with their assigned slots.
 
 ## Protocol
 
@@ -187,17 +196,17 @@ so they can be studied later. Keypress digits are never logged.
 | 0x16–0x18 | Programming values shown on the keypad | Log |
 | 0x19 | Entry/exit delay setting | Log |
 | 0x1E | Chime on/off reply (data[3]) | Log |
-| 0x20 | Event log entry while scrolling MEM (see below) | Log with names |
+| 0x20 | Event log entry while scrolling MEM (see below) | Keypad MEM display and log |
 | 0x23 | Panel info: hardware (BE16 bytes 1–2, e.g. v908), firmware (bytes 3–4) | Entities |
 | 0x50 | Output bitmask (bit = output) | Output entities |
-| 0x54 | Panel clock every 15 s: day of week (1 = Sun), minutes since midnight (BE16), seconds, day, month, year — e.g. `07.01.1B.0F.0C.0C.1A` = Sat 04:43:15 12-12-2026 | Log hourly |
+| 0x54 | Panel clock every 15 s: day of week (1 = Sun), minutes since midnight (BE16), seconds, day, month, year — e.g. `07.01.1B.0F.0C.0C.1A` = Sat 04:43:15 12-12-2026 | Panel clock and hourly log |
 | 0xA0 | Keypad left the event log | Log |
 | 0xA1 | Keypress (keypad → panel; also what the ESP sends) | Log (key names only, digits masked) |
 | 0xA9 | Keypad asks for an event log entry (data[1] = slot) | Log |
 
 ### Event log (`0x20`) codes
 
-data[1] = slot (event # = 200 + slot − `0xC8`), data[2] = code, data[3..7] = timestamp (data[6] low 5 bits = day of month).
+The payload contains the slot at index 1 and event code at index 2. The current-fault screen has no event time. For history, bytes 3–4 appear to start with 11 bits of minutes since midnight in big-endian order. The remaining date fields in bytes 5–6 are provisional. Seconds are omitted.
 
 | Code | Event |
 |------|-------|

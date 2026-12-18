@@ -1,0 +1,36 @@
+esphome:
+  name: crow-sim
+host:
+logger:
+external_components:
+  - source:
+      type: local
+      path: ..
+    components: [crow_alarm_panel]
+crow_alarm_panel:
+  id: panel
+  clock_pin: 32
+  data_pin: 33
+  address: 0
+  keypads:
+    - name: Sim
+      address: 0
+alarm_control_panel:
+  - platform: crow_alarm_panel
+    name: Test
+    crow_alarm_panel_id: panel
+    requires_code: true
+    trigger_outputs: [1, 2]
+text_sensor:
+  - platform: crow_alarm_panel
+    crow_alarm_panel_id: panel
+    type: armed_state
+    name: Status
+binary_sensor:
+  - platform: crow_alarm_panel
+    crow_alarm_panel_id: panel
+    type: zone
+    zone: 2
+    name: Test motion
+    filters:
+      - delayed_off: 4000ms

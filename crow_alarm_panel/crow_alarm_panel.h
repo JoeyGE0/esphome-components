@@ -50,9 +50,7 @@ static const uint8_t SETTING_VALUE3 = 0x18;  // for flashing LEDs > 255
 
 static const uint8_t RESPONSE_TIME = 0x19;  // entry/exit delay setting (minutes BE16)
 static const uint8_t MEMORY_EVENT = 0x20;   // MEM log broadcast (panel → bus)
-// 0x20 payload: [0]=00, [1]=slot (event # = 200 + slot - 0xC8), [2]=event code (see
-//   memory_event_name() in the .cpp), [3..7]=timestamp; [6] low 5 bits = day of month,
-//   upper bits of [6..7] track the month (not fully decoded). Time of day not decoded.
+// MEM 0x70 shows current faults. Other codes can carry an estimated event time in bytes 3-6.
 static const uint8_t CHIME_STATUS = 0x1E;    // chime on/off reply: data[3] 01 = on, 00 = off
 static const uint8_t MEMORY_EXIT = 0xA0;     // keypad left the event log (MEM) display
 static const uint8_t MEMORY_DISPLAY = 0xA9;  // keypad asks for an event log entry: data[1] = slot
@@ -127,6 +125,10 @@ class CrowAlarmPanelStore {
   uint32_t prev_falling_edge_time_us_{0};        // Track last falling edge for glitch filtering
 
   volatile bool inside_{false};
+  // Consecutive 1 bits seen on the line (any frame state). HDLC idle = steady 1s, so a long run
+  // means nobody is sending. Same rule as the working Crow Runner interface (MadDoct): >= 10.
+  volatile uint8_t idle_ones_{0};
+  static const uint8_t IDLE_ONES_REQUIRED = 10;
 
  protected:
   ISRInternalGPIOPin clock_pin_;
@@ -134,10 +136,6 @@ class CrowAlarmPanelStore {
   uint8_t num_bits_{0};
   uint8_t boundary_buffer_{0};
   uint8_t ones_{0};  // consecutive 1 bits, for HDLC un-stuffing
-  // Consecutive 1 bits seen on the line (any frame state). HDLC idle = steady 1s, so a long run
-  // means nobody is sending. Same rule as the working Crow Runner interface (MadDoct): >= 10.
-  volatile uint8_t idle_ones_{0};
-  static const uint8_t IDLE_ONES_REQUIRED = 10;
 
  public:
   static const uint32_t BUS_IDLE_TIMEOUT_US = 5000;                // 5ms idle = bus free
@@ -221,6 +219,8 @@ class CrowAlarmPanel : public Component {
   void register_battery_state(binary_sensor::BinarySensor *sensor) { this->battery_state_ = sensor; }
   /// ON when clock edges seen within PANEL_BUS_CONNECTED_TIMEOUT_US (panel bus alive / ESP wired).
   void register_panel_bus_connected(binary_sensor::BinarySensor *sensor) { this->panel_bus_connected_ = sensor; }
+  void register_panel_clock(text_sensor::TextSensor *sensor) { this->panel_clock_ = sensor; }
+  void register_mem_display(text_sensor::TextSensor *sensor) { this->mem_display_ = sensor; }
   void register_hardware_version(text_sensor::TextSensor *sensor) { this->hardware_version_ = sensor; }
   void register_firmware_version(text_sensor::TextSensor *sensor) { this->firmware_version_ = sensor; }
   void register_output_binary_sensor(binary_sensor::BinarySensor *sensor, uint8_t output_number) {
@@ -250,21 +250,22 @@ class CrowAlarmPanel : public Component {
     });
   }
   void register_alarm_control_panel(CrowAlarmControlPanel *acp) { this->alarm_control_panel_ = acp; }
+  void update_status_text(alarm_control_panel::AlarmControlPanelState state);
   void set_trigger_outputs_mask(uint8_t mask) { this->trigger_outputs_mask_ = mask; }
 
   /// Return true when the request was accepted (queued/sent), false when refused.
   bool arm_away();
   bool arm_stay();
   bool disarm(const std::string &code);
-  bool is_disarm_in_progress() const { return this->disarm_in_progress_; }
-  bool is_arm_in_progress() const { return this->arm_in_progress_; }
+  bool is_disarm_in_progress() const { return this->request_ == Request::DISARM; }
+  bool is_arm_in_progress() const { return this->request_ == Request::ARM; }
   bool is_armed() const;
 
   Trigger<uint8_t, std::vector<uint8_t>> *get_on_message_trigger() const { return this->on_message_trigger_; }
 
-  void send_packet(uint8_t type, const std::vector<uint8_t> &data);
+  bool send_packet(uint8_t type, const std::vector<uint8_t> &data);
 
-  void keypress(uint8_t key);
+  bool keypress(uint8_t key);
 
  protected:
   void handle_frame_(uint8_t type, const std::vector<uint8_t> &data);
@@ -275,15 +276,26 @@ class CrowAlarmPanel : public Component {
   CrowAlarmPanelKeypad find_keypad_(uint8_t address);
   bool is_bus_idle_();
 
-  // Transmission methods (blocking)
-  void send_packet_blocking_(const std::vector<uint8_t> &packet);
+  enum class Request : uint8_t { NONE, ARM, DISARM };
+  enum class TxResult : uint8_t { NOT_STARTED, INCOMPLETE, SENT };
+  bool arm_(uint8_t key);
+  bool try_arm_();
+  bool arm_window_closed_() const;
+  TxResult transmit_(uint8_t type, const std::vector<uint8_t> &data);
+  uint8_t pending_arm_key_{0};
+  uint8_t arm_attempts_{0};
+  uint32_t last_arm_attempt_ms_{0};
+  bool clock_present_() const;
+  bool request_expired_() const;
+  void clear_request_();
+  void cancel_request_(const char *reason);
+  void service_request_();
+  TxResult send_packet_blocking_(const std::vector<uint8_t> &packet);
   bool wait_for_clock_edge_(bool wait_for_high, uint32_t timeout_us);
-  std::vector<uint8_t> keypress_queue_;
+  Request request_{Request::NONE};
+  uint32_t request_started_ms_{0};
   uint32_t last_keypress_sent_ms_{0};
-  bool disarm_in_progress_{false};
-  uint32_t disarm_started_ms_{0};
-  bool arm_in_progress_{false};
-  uint32_t arm_started_ms_{0};
+  std::vector<uint8_t> keypress_queue_;
 
   CrowAlarmPanelStore store_;
   InternalGPIOPin *clock_pin_{nullptr};
@@ -294,6 +306,14 @@ class CrowAlarmPanel : public Component {
   std::map<uint8_t, std::vector<uint8_t>> last_frame_;
   uint32_t last_clock_log_ms_{0};
   bool clock_logged_{false};
+  text_sensor::TextSensor *panel_clock_{nullptr};
+  text_sensor::TextSensor *mem_display_{nullptr};
+  uint32_t last_clock_ms_{0};
+  uint32_t last_mem_ms_{0};
+  bool clock_fresh_{false};
+  bool mem_open_{false};
+  void update_display_age_();
+  void handle_mem_display_(const std::vector<uint8_t> &data);
   bool frame_changed_(uint8_t type, const std::vector<uint8_t> &data);
   text_sensor::TextSensor *armed_state_{nullptr};
   binary_sensor::BinarySensor *panel_ready_{nullptr};
@@ -319,7 +339,6 @@ class CrowAlarmPanel : public Component {
 class CrowAlarmControlPanel : public alarm_control_panel::AlarmControlPanel, public Component {
  public:
   void setup() override;
-  void loop() override;
   void dump_config() override;
 
   // State reported by the panel. Disarmed/armed states are saved to flash and
@@ -328,8 +347,7 @@ class CrowAlarmControlPanel : public alarm_control_panel::AlarmControlPanel, pub
   void publish_panel_state(alarm_control_panel::AlarmControlPanelState state);
   // Siren outputs changed: armed + siren on = TRIGGERED; siren off = back to armed.
   void set_siren_active(bool active);
-  // HA asked to arm/disarm: show ARMING/DISARMING; revert if the panel never answers.
-  void begin_request(alarm_control_panel::AlarmControlPanelState transitional);
+  void refresh_state();
   uint32_t get_supported_features() const override {
     return alarm_control_panel::ACP_FEAT_ARM_AWAY | alarm_control_panel::ACP_FEAT_ARM_HOME;
   }
@@ -351,8 +369,7 @@ class CrowAlarmControlPanel : public alarm_control_panel::AlarmControlPanel, pub
   // Last disarmed/armed state the panel confirmed.
   alarm_control_panel::AlarmControlPanelState stable_state_{alarm_control_panel::ACP_STATE_DISARMED};
   bool siren_active_{false};
-  bool awaiting_panel_{false};
-  uint32_t request_started_ms_{0};
+  alarm_control_panel::AlarmControlPanelState reported_state_{alarm_control_panel::ACP_STATE_DISARMED};
 };
 
 }  // namespace crow_alarm_panel

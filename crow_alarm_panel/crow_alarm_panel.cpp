@@ -1,4 +1,5 @@
 #include "crow_alarm_panel.h"
+#include "esphome/core/alloc_helpers.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
 
@@ -6,6 +7,12 @@ namespace esphome {
 namespace crow_alarm_panel {
 
 static const char *const TAG = "crow_alarm_panel";
+static constexpr uint32_t REQUEST_TIMEOUT_MS = 20000;
+static constexpr uint32_t ARM_RETRY_WINDOW_MS = 1500;
+static constexpr uint32_t ARM_RETRY_SPACING_MS = 350;
+static constexpr uint8_t ARM_MAX_ATTEMPTS = 3;
+static constexpr uint32_t KEY_INTERVAL_MS = 500;
+static constexpr uint32_t KEY_GRACE_MS = 500;
 
 // Name for a key code without revealing digits (digits are user codes).
 static std::string key_name(uint8_t key) {
@@ -84,11 +91,18 @@ static const char *memory_event_name(uint8_t code) {
       return "AC power failed";
     case 0x6F:
       return "AC power restored";
-    case 0x70:
-      return "Current-faults screen (byte 4 = fault bits, 0x02 = AC fuse/output fail)";
     default:
       return "unknown";
   }
+}
+
+// The panel year is an offset from 2000. Validate before indexing the table.
+static bool valid_date(unsigned year, unsigned month, unsigned day) {
+  static constexpr uint8_t LENGTHS[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  if (year > 99 || month < 1 || month > 12 || day == 0)
+    return false;
+  const unsigned leap_day = month == 2 && year % 4 == 0;
+  return day <= LENGTHS[month - 1] + leap_day;
 }
 
 static std::string binary_indices(uint8_t byte) {
@@ -199,7 +213,7 @@ void CrowAlarmPanel::setup() {
     });
   }
 
-  if (this->armed_state_ != nullptr) {
+  if (this->armed_state_ != nullptr && this->alarm_control_panel_ == nullptr) {
     this->publish_text_sensor_if_changed_(this->armed_state_, &this->last_armed_state_, "disarmed");
   }
   // Panel ready / mains / battery / versions stay unknown until the panel reports them,
@@ -251,8 +265,7 @@ void CrowAlarmPanel::update_panel_bus_connected_() {
   if (this->panel_bus_connected_ == nullptr) {
     return;
   }
-  const uint32_t elapsed_us = micros() - this->store_.last_clock_time_;
-  const bool connected = elapsed_us < CrowAlarmPanelStore::PANEL_BUS_CONNECTED_TIMEOUT_US;
+  const bool connected = this->clock_present_();
   if (!this->panel_bus_connected_known_ || connected != this->panel_bus_connected_published_) {
     this->panel_bus_connected_published_ = connected;
     this->panel_bus_connected_known_ = true;
@@ -285,6 +298,11 @@ bool CrowAlarmPanel::frame_changed_(uint8_t type, const std::vector<uint8_t> &da
 void CrowAlarmPanel::handle_frame_(uint8_t type, const std::vector<uint8_t> &data) {
   ESP_LOGV(TAG, "Received data: [%02x.%s]", type, type == KEYPRESS ? "(keypress)" : hex_pretty(data).c_str());
   const bool changed = type != KEYPRESS && this->frame_changed_(type, data);
+
+  if (this->pending_arm_key_ &&
+      (type == MEMORY_DISPLAY || type == MEMORY_EVENT || (type == KEYPAD_STATE && data.size() >= 2 && data[1] != 0))) {
+    this->cancel_request_("Keypad menu activity");
+  }
 
   switch (type) {
     case OUTPUT_STATE:
@@ -328,12 +346,10 @@ void CrowAlarmPanel::handle_frame_(uint8_t type, const std::vector<uint8_t> &dat
         // Zone activity says nothing about the arm state (PIRs move while armed Stay),
         // so the arm state only follows the panel's 0x11 frames.
         if (triggered_alarmed && this->is_armed()) {
-          if (this->armed_state_ != nullptr) {
-            this->publish_text_sensor_if_changed_(this->armed_state_, &this->last_armed_state_, "pending");
-          }
-          if (this->alarm_control_panel_ != nullptr &&
-              this->alarm_control_panel_->get_state() != alarm_control_panel::ACP_STATE_TRIGGERED) {
+          if (this->alarm_control_panel_ != nullptr) {
             this->alarm_control_panel_->publish_panel_state(alarm_control_panel::ACP_STATE_PENDING);
+          } else {
+            this->update_status_text(alarm_control_panel::ACP_STATE_PENDING);
           }
           ESP_LOGD(TAG, "Alarm pending from zone %d", zone.zone);
         }
@@ -341,7 +357,13 @@ void CrowAlarmPanel::handle_frame_(uint8_t type, const std::vector<uint8_t> &dat
       break;
     }
     case ARMED_STATE: {
+      // A panel response takes precedence over any unsent attempt.
+      const bool cancel_unsent = this->pending_arm_key_ != 0;
+      if (cancel_unsent)
+        this->clear_request_();
       if (data.size() < 2) {
+        if (cancel_unsent && this->alarm_control_panel_)
+          this->alarm_control_panel_->refresh_state();
         ESP_LOGW(TAG, "Armed state too short, discarding");
         break;
       }
@@ -355,6 +377,8 @@ void CrowAlarmPanel::handle_frame_(uint8_t type, const std::vector<uint8_t> &dat
         ESP_LOGD(TAG, "Disarmed [%02x.%s]", type, hex_pretty(data).c_str());
         this->publish_armed_state_("disarmed", alarm_control_panel::ACP_STATE_DISARMED);
       } else {
+        if (cancel_unsent && this->alarm_control_panel_)
+          this->alarm_control_panel_->refresh_state();
         ESP_LOGI(TAG, "Armed state unknown [%02x.%s]", type, hex_pretty(data).c_str());
       }
       break;
@@ -432,6 +456,8 @@ void CrowAlarmPanel::handle_frame_(uint8_t type, const std::vector<uint8_t> &dat
         ESP_LOGW(TAG, "Keypress too short, discarding");
         break;
       }
+      if (this->pending_arm_key_ || !this->keypress_queue_.empty())
+        this->cancel_request_("Physical keypad activity");
       CrowAlarmPanelKeypad keypad = this->find_keypad_(data[0]);
       ESP_LOGD(TAG, "Key %s pressed on %s", key_name(data[1]).c_str(), keypad.name.c_str());
       break;
@@ -445,6 +471,19 @@ void CrowAlarmPanel::handle_frame_(uint8_t type, const std::vector<uint8_t> &dat
         static const char *const DAYS[] = {"?", "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
         const char *dow = data[0] <= 7 ? DAYS[data[0]] : "?";
         const unsigned minutes = (unsigned(data[1]) << 8) | data[2];
+        if (data[0] == 0 || data[0] > 7 || minutes >= 1440 || data[3] >= 60 || !valid_date(data[6], data[5], data[4])) {
+          ESP_LOGW(TAG, "Ignoring invalid panel clock");
+          break;
+        }
+        if (this->panel_clock_ != nullptr) {
+          this->last_clock_ms_ = millis();
+          this->clock_fresh_ = true;
+          char stamp[32];
+          snprintf(stamp, sizeof(stamp), "%s %02u-%02u-%04u %02u:%02u:%02u", dow, data[4], data[5], 2000U + data[6],
+                   minutes / 60, minutes % 60, data[3]);
+          if (this->panel_clock_->state != stamp)
+            this->panel_clock_->publish_state(stamp);
+        }
         // A clock line every hour (and the first after boot) at DEBUG; the 15 s ticks in between at VERBOSE.
         const uint32_t now = millis();
         const bool show = !this->clock_logged_ || now - this->last_clock_log_ms_ > 3600000;
@@ -476,6 +515,9 @@ void CrowAlarmPanel::handle_frame_(uint8_t type, const std::vector<uint8_t> &dat
                hex_pretty(data).c_str());
       break;
     case MEMORY_EXIT:
+      this->mem_open_ = false;
+      if (this->mem_display_ && this->mem_display_->state != "MEM closed")
+        this->mem_display_->publish_state("MEM closed");
       ESP_LOGD(TAG, "Keypad left the event log [%s]", hex_pretty(data).c_str());
       break;
     case KEYPAD_COMMAND: {
@@ -535,17 +577,7 @@ void CrowAlarmPanel::handle_frame_(uint8_t type, const std::vector<uint8_t> &dat
       break;
     }
     case MEMORY_EVENT: {
-      // Event log entry shown while scrolling MEM on the keypad (see keypad-bus-notes.md).
-      // data[1] = slot (event # = 200 + slot - 0xC8, wraps), data[2] = event code,
-      // data[3..7] = timestamp (data[6] low 5 bits = day of month; time of day not decoded).
-      if (data.size() < 3) {
-        ESP_LOGW(TAG, "Memory event too short, discarding");
-        break;
-      }
-      const int event_number = 200 + (int) data[1] - 0xC8;
-      const int day = data.size() > 6 ? (data[6] & 0x1F) : 0;
-      ESP_LOGD(TAG, "Memory event #%d: %s (code 0x%02X, day %d) [%s]", event_number, memory_event_name(data[2]),
-               data[2], day, hex_pretty(data).c_str());
+      this->handle_mem_display_(data);
       break;
     }
     default:
@@ -553,6 +585,61 @@ void CrowAlarmPanel::handle_frame_(uint8_t type, const std::vector<uint8_t> &dat
       break;
   }
   this->on_message_trigger_->trigger(type, data);
+}
+
+void CrowAlarmPanel::handle_mem_display_(const std::vector<uint8_t> &data) {
+  if (data.size() < 3 || data[0] != 0) {
+    ESP_LOGW(TAG, "Ignoring invalid MEM report");
+    return;
+  }
+  char line[112];
+  if (data[2] == 0x70) {
+    // Only these two complete current-fault patterns have LCD annotations.
+    // Include the other fields in the check to avoid reporting a false all-clear.
+    const bool known_layout =
+        data.size() == 9 && data[3] == 0 && data[5] == 0 && data[6] == 0 && data[7] == 1 && data[8] == data[4];
+    const char *description = "Current faults - unrecognized report";
+    if (known_layout && data[4] == 0)
+      description = "No current faults";
+    else if (known_layout && data[4] == 2)
+      description = "Current faults - AC-fuse-O/P Fail";
+    snprintf(line, sizeof(line), "%s", description);
+  } else {
+    char when[40] = "time unknown";
+    if (data.size() >= 7) {
+      // Historical records use a packed timestamp, distinct from the live clock.
+      const unsigned minutes = (unsigned(data[3]) << 3) | (data[4] >> 5);
+      const unsigned year = (data[5] >> 1) & 63;
+      const unsigned month = ((data[5] & 1) << 3) | (data[6] >> 5);
+      const unsigned day = data[6] & 31;
+      if (minutes < 1440 && valid_date(year, month, day))
+        snprintf(when, sizeof(when), "est. %02u-%02u-%04u %02u:%02u", day, month, 2000U + year, minutes / 60,
+                 minutes % 60);
+    }
+    snprintf(line, sizeof(line), "History #%u - %s - %s", data[1], memory_event_name(data[2]), when);
+    ESP_LOGD(TAG, "Memory event #%u: %s (code 0x%02X, %s) [%s]", data[1], memory_event_name(data[2]), data[2], when,
+             hex_pretty(data).c_str());
+  }
+  if (data[2] == 0x70)
+    ESP_LOGD(TAG, "%s [%s]", line, hex_pretty(data).c_str());
+  if (this->mem_display_) {
+    this->last_mem_ms_ = millis();
+    this->mem_open_ = true;
+    if (this->mem_display_->state != line)
+      this->mem_display_->publish_state(line);
+  }
+}
+
+void CrowAlarmPanel::update_display_age_() {
+  const uint32_t now = millis();
+  if (this->clock_fresh_ && now - this->last_clock_ms_ >= 60000) {
+    this->clock_fresh_ = false;
+    this->panel_clock_->publish_state("No recent clock report");
+  }
+  if (this->mem_open_ && now - this->last_mem_ms_ >= 60000) {
+    this->mem_open_ = false;
+    this->mem_display_->publish_state("No recent MEM report");
+  }
 }
 
 void CrowAlarmPanel::loop() {
@@ -581,47 +668,69 @@ void CrowAlarmPanel::loop() {
   if (dropped != this->frames_dropped_logged_) {
     ESP_LOGW(TAG, "Dropped %u bus frame(s): loop fell behind", (unsigned) (dropped - this->frames_dropped_logged_));
     this->frames_dropped_logged_ = dropped;
+    if (this->pending_arm_key_ || !this->keypress_queue_.empty())
+      this->cancel_request_("Lost a panel report");
   }
 
-  // Send queued keypresses without blocking the caller that enqueued them
-  if (!this->keypress_queue_.empty() && this->is_bus_idle_()) {
-    const uint32_t now_ms = millis();
-    if (now_ms - this->last_keypress_sent_ms_ >= 500) {
-      uint8_t key = this->keypress_queue_.front();
-      this->keypress_queue_.erase(this->keypress_queue_.begin());
-      ESP_LOGD(TAG, "Sending queued keypress: %s", key_name(key).c_str());
-      this->keypress(key);
-      this->last_keypress_sent_ms_ = now_ms;
-
-      // Clear disarm flag when ENTER is sent during a disarm operation
-      if (key == KEY_ENTER && this->disarm_in_progress_) {
-        this->disarm_in_progress_ = false;
-        this->arm_in_progress_ = false;  // Also clear arm flag since disarm completes any arm operation
-        ESP_LOGD(TAG, "Disarm sequence completed, clearing disarm and arm flags");
-      }
-
-      // Clear arm flag when ARM or STAY keys are sent during an arm operation
-      if ((key == KEY_ARM || key == KEY_STAY) && this->arm_in_progress_) {
-        this->arm_in_progress_ = false;
-        this->disarm_in_progress_ = false;  // Also clear disarm flag since arm completes any disarm operation
-        ESP_LOGD(TAG, "Arm sequence completed, clearing arm and disarm flags");
-      }
-    }
-  }
-
-  // Timeout protection: Clear disarm flag if it's been too long (30 seconds)
-  if (this->disarm_in_progress_ && (millis() - this->disarm_started_ms_ > 30000)) {
-    ESP_LOGW(TAG, "Disarm timeout reached, clearing disarm flag");
-    this->disarm_in_progress_ = false;
-  }
-
-  // Timeout protection: Clear arm flag if it's been too long (30 seconds)
-  if (this->arm_in_progress_ && (millis() - this->arm_started_ms_ > 30000)) {
-    ESP_LOGW(TAG, "Arm timeout reached, clearing arm flag");
-    this->arm_in_progress_ = false;
-  }
-
+  this->service_request_();
+  this->update_display_age_();
   this->update_panel_bus_connected_();
+}
+
+bool CrowAlarmPanel::clock_present_() const {
+  const uint32_t last = this->store_.last_clock_time_;
+  return last != 0 && micros() - last < CrowAlarmPanelStore::PANEL_BUS_CONNECTED_TIMEOUT_US;
+}
+
+bool CrowAlarmPanel::request_expired_() const {
+  return this->request_ != Request::NONE && millis() - this->request_started_ms_ >= REQUEST_TIMEOUT_MS;
+}
+
+void CrowAlarmPanel::clear_request_() {
+  this->pending_arm_key_ = 0;
+  this->arm_attempts_ = 0;
+  this->keypress_queue_.clear();
+  this->request_ = Request::NONE;
+}
+
+void CrowAlarmPanel::cancel_request_(const char *reason) {
+  this->clear_request_();
+  ESP_LOGW(TAG, "%s. Request cancelled, no retry", reason);
+  if (this->alarm_control_panel_ != nullptr)
+    this->alarm_control_panel_->refresh_state();
+}
+
+void CrowAlarmPanel::service_request_() {
+  if (this->request_ == Request::NONE)
+    return;
+  if (this->request_expired_() || !this->clock_present_()) {
+    this->cancel_request_("No panel confirmation or bus clock");
+    return;
+  }
+  if (this->pending_arm_key_) {
+    if (this->arm_window_closed_())
+      this->cancel_request_("Arm retry window closed");
+    else if (millis() - this->last_arm_attempt_ms_ >= ARM_RETRY_SPACING_MS)
+      this->try_arm_();
+    return;
+  }
+  if (this->keypress_queue_.empty())
+    return;  // Waiting for the panel. Never resend a completed sequence.
+
+  // Preserve 500 ms spacing, allowing at most another 500 ms for a busy bus.
+  const uint32_t elapsed = millis() - this->last_keypress_sent_ms_;
+  if (elapsed >= KEY_INTERVAL_MS + KEY_GRACE_MS) {
+    this->cancel_request_("Missed keypad send window");
+    return;
+  }
+  if (elapsed < KEY_INTERVAL_MS || !this->is_bus_idle_())
+    return;
+  if (!this->keypress(this->keypress_queue_.front())) {
+    this->cancel_request_("Keypad transmission failed");
+    return;
+  }
+  this->keypress_queue_.erase(this->keypress_queue_.begin());
+  this->last_keypress_sent_ms_ = millis();
 }
 
 bool CrowAlarmPanel::is_bus_idle_() {
@@ -676,7 +785,7 @@ bool CrowAlarmPanel::wait_for_clock_edge_(bool wait_for_state, uint32_t timeout_
 /**
  * @brief Send a packet over the Crow alarm panel bus, blocking until complete.
  */
-void CrowAlarmPanel::send_packet_blocking_(const std::vector<uint8_t> &packet) {
+CrowAlarmPanel::TxResult CrowAlarmPanel::send_packet_blocking_(const std::vector<uint8_t> &packet) {
   // Bytes to bits, LSB first. HDLC rule: between the 0x7E flags, after five 1s in a
   // row insert a 0 (the panel removes it again). Flags themselves are sent as-is.
   static const uint16_t MAX_BITS = 256;
@@ -693,7 +802,7 @@ void CrowAlarmPanel::send_packet_blocking_(const std::vector<uint8_t> &packet) {
     for (uint8_t j = 0; j < 8; j++) {
       if (bit_count >= MAX_BITS - 1) {
         ESP_LOGW(TAG, "Packet too long to send");
-        return;
+        return TxResult::NOT_STARTED;
       }
       const bool bit = (byte >> j) & 1;
       bits[bit_count++] = bit;
@@ -722,7 +831,12 @@ void CrowAlarmPanel::send_packet_blocking_(const std::vector<uint8_t> &packet) {
       !this->wait_for_clock_edge_(true, CrowAlarmPanelStore::TX_START_TIMEOUT_US)) {
     // Release data pin back to input (idle high via panel pull-up) before bailing
     this->data_pin_->pin_mode(gpio::FLAG_INPUT);
-    return;
+    return TxResult::NOT_STARTED;
+  }
+
+  if (this->request_expired_() || this->arm_window_closed_()) {
+    this->data_pin_->pin_mode(gpio::FLAG_INPUT);
+    return TxResult::NOT_STARTED;
   }
 
   // Transmit each bit on clock falling edge
@@ -736,14 +850,11 @@ void CrowAlarmPanel::send_packet_blocking_(const std::vector<uint8_t> &packet) {
       this->data_pin_->digital_write(false);  // actively pull low for 0
     }
 
-    // Wait for falling edge to ensure the panel has sampled the bit
-    if (!this->wait_for_clock_edge_(false, CrowAlarmPanelStore::TX_BIT_TIMEOUT_US)) {
-      break;
-    }
-
-    // Wait for rising edge before next bit. This prevents the line from releasing high too early
-    if (!this->wait_for_clock_edge_(true, CrowAlarmPanelStore::TX_BIT_TIMEOUT_US)) {
-      break;
+    if (!this->wait_for_clock_edge_(false, CrowAlarmPanelStore::TX_BIT_TIMEOUT_US) ||
+        !this->wait_for_clock_edge_(true, CrowAlarmPanelStore::TX_BIT_TIMEOUT_US)) {
+      this->data_pin_->pin_mode(gpio::FLAG_INPUT);
+      this->store_.last_transmission_time_ = millis();
+      return TxResult::INCOMPLETE;
     }
   }
 
@@ -752,69 +863,87 @@ void CrowAlarmPanel::send_packet_blocking_(const std::vector<uint8_t> &packet) {
 
   // Track last transmission time
   this->store_.last_transmission_time_ = millis();
+  return TxResult::SENT;
 }
 
-bool CrowAlarmPanel::arm_away() {
-  if (this->arm_in_progress_) {
-    ESP_LOGW(TAG, "Arm operation already in progress, ignoring new arm request");
+bool CrowAlarmPanel::arm_away() { return this->arm_(KEY_ARM); }
+
+bool CrowAlarmPanel::arm_stay() { return this->arm_(KEY_STAY); }
+
+bool CrowAlarmPanel::arm_(uint8_t key) {
+  if (this->request_ != Request::NONE || !this->clock_present_() || this->is_armed()) {
+    ESP_LOGW(TAG, "Cannot arm: busy, missing clock or already armed");
     return false;
   }
-
-  ESP_LOGD(TAG, "Arm away");
-  this->arm_in_progress_ = true;
-  this->arm_started_ms_ = millis();
-  this->keypress(KEY_ARM);
+  this->request_ = Request::ARM;
+  this->request_started_ms_ = millis();
+  this->pending_arm_key_ = key;
+  this->arm_attempts_ = 0;
+  if (!this->try_arm_())
+    return false;
+  if (this->alarm_control_panel_ != nullptr)
+    this->alarm_control_panel_->refresh_state();
   return true;
 }
 
-bool CrowAlarmPanel::arm_stay() {
-  if (this->arm_in_progress_) {
-    ESP_LOGW(TAG, "Arm operation already in progress, ignoring new arm request");
-    return false;
-  }
+bool CrowAlarmPanel::arm_window_closed_() const {
+  return this->pending_arm_key_ && millis() - this->request_started_ms_ >= ARM_RETRY_WINDOW_MS;
+}
 
-  ESP_LOGD(TAG, "Arm stay");
-  this->arm_in_progress_ = true;
-  this->arm_started_ms_ = millis();
-  this->keypress(KEY_STAY);
-  return true;
+bool CrowAlarmPanel::try_arm_() {
+  // Retry only when no bit was transmitted. Replaying an ambiguous send
+  // could duplicate an action the panel already accepted.
+  this->last_arm_attempt_ms_ = millis();
+  ++this->arm_attempts_;
+  const auto result = this->transmit_(KEYPRESS, {this->pending_arm_key_});
+  if (result == TxResult::SENT) {
+    this->pending_arm_key_ = 0;
+    return true;
+  }
+  if (result == TxResult::NOT_STARTED && this->arm_attempts_ < ARM_MAX_ATTEMPTS && !this->arm_window_closed_()) {
+    ESP_LOGD(TAG, "Arm not sent, retry pending (%u/%u)", this->arm_attempts_, ARM_MAX_ATTEMPTS);
+    return true;
+  }
+  this->cancel_request_(result == TxResult::INCOMPLETE ? "Arm delivery uncertain" : "Arm not sent");
+  return false;
 }
 
 bool CrowAlarmPanel::disarm(const std::string &code) {
-  bool has_digit = false;
-  for (char ch : code) {
-    has_digit |= (ch >= '0' && ch <= '9');
+  if (this->pending_arm_key_) {
+    this->cancel_request_("Unsent arm cancelled by disarm");
+    return true;
   }
-  if (!has_digit) {
-    ESP_LOGW(TAG, "Cannot disarm - no code");
+  // Reject a sequence that could not finish even at the minimum spacing.
+  if (code.empty() || code.size() >= REQUEST_TIMEOUT_MS / KEY_INTERVAL_MS ||
+      code.find_first_not_of("0123456789") != std::string::npos) {
+    ESP_LOGW(TAG, "Invalid disarm code format");
     return false;
   }
-  if (!this->is_armed()) {
-    ESP_LOGW(TAG, "Cannot disarm - alarm is not armed (current state: %s)",
-             this->armed_state_ ? this->armed_state_->state.c_str() : "unknown");
+  if (!this->is_armed() || this->is_disarm_in_progress() || !this->clock_present_()) {
+    ESP_LOGW(TAG, "Cannot disarm: busy, missing clock or not armed");
     return false;
   }
-
-  if (this->disarm_in_progress_) {
-    ESP_LOGW(TAG, "Disarm already in progress, ignoring new disarm request");
-    return false;
-  }
-
-  ESP_LOGD(TAG, "Disarm with code (queued)");
-  this->disarm_in_progress_ = true;
-  this->disarm_started_ms_ = millis();
-  for (char c : code) {
-    if (c >= '0' && c <= '9') {
-      this->keypress_queue_.push_back(c - '0');
-    }
-  }
+  // An explicit disarm may supersede an already transmitted arm request.
+  // Never append to a prior sequence.
+  this->clear_request_();
+  this->request_ = Request::DISARM;
+  this->request_started_ms_ = millis();
+  this->last_keypress_sent_ms_ = this->request_started_ms_ - KEY_INTERVAL_MS;
+  for (char c : code)
+    this->keypress_queue_.push_back(c - '0');
   this->keypress_queue_.push_back(KEY_ENTER);
+  if (this->alarm_control_panel_ != nullptr)
+    this->alarm_control_panel_->refresh_state();
   return true;
 }
 
 void CrowAlarmPanel::set_output(uint8_t output, bool state) {}
 
-void CrowAlarmPanel::send_packet(uint8_t type, const std::vector<uint8_t> &data) {
+bool CrowAlarmPanel::send_packet(uint8_t type, const std::vector<uint8_t> &data) {
+  return this->transmit_(type, data) == TxResult::SENT;
+}
+
+CrowAlarmPanel::TxResult CrowAlarmPanel::transmit_(uint8_t type, const std::vector<uint8_t> &data) {
   // Build packet with boundaries
   std::vector<uint8_t> packet;
   packet.push_back(BOUNDARY);  // Start boundary
@@ -824,30 +953,12 @@ void CrowAlarmPanel::send_packet(uint8_t type, const std::vector<uint8_t> &data)
   packet.push_back(BOUNDARY);                // End boundary
   packet.push_back(PACKET_COMPLETE_MARKER);  // Explicit end marker
 
-  // Wait (bounded) for the bus to go idle; never block forever if the bus is stuck or unplugged.
-  const uint32_t wait_start = millis();
-  while (!this->is_bus_idle_()) {
-    if (millis() - wait_start > 500) {
-      ESP_LOGW(TAG, "Bus not idle after 500 ms, packet not sent");
-      return;
-    }
-    delay(10);  // Each packet takes around 30ms to fully send
-    yield();
-  }
-
-  ESP_LOGD(TAG, "Sending packet type %02x", type);
-
-  // Send it (blocks until complete)
-  this->send_packet_blocking_(packet);
-
-  ESP_LOGD(TAG, "Packet sent");
+  if (!this->clock_present_() || this->request_expired_() || this->arm_window_closed_() || !this->is_bus_idle_())
+    return TxResult::NOT_STARTED;
+  return this->send_packet_blocking_(packet);
 }
 
-void CrowAlarmPanel::keypress(uint8_t key) {
-  ESP_LOGD(TAG, "Keypress: %s", key_name(key).c_str());
-  std::vector<uint8_t> data = {key};
-  this->send_packet(KEYPRESS, data);
-}
+bool CrowAlarmPanel::keypress(uint8_t key) { return this->send_packet(KEYPRESS, {key}); }
 
 bool CrowAlarmPanel::is_armed() const {
   if (this->alarm_control_panel_ != nullptr) {
@@ -858,13 +969,23 @@ bool CrowAlarmPanel::is_armed() const {
   }
   return false;
 }
+
 void CrowAlarmPanel::publish_armed_state_(const char *text, alarm_control_panel::AlarmControlPanelState acp_state) {
-  if (this->armed_state_ != nullptr) {
-    this->publish_text_sensor_if_changed_(this->armed_state_, &this->last_armed_state_, text);
-  }
+  using namespace alarm_control_panel;
+  if (acp_state == ACP_STATE_DISARMED || (this->is_arm_in_progress() && acp_state != ACP_STATE_ARMING))
+    this->clear_request_();
   if (this->alarm_control_panel_ != nullptr) {
     this->alarm_control_panel_->publish_panel_state(acp_state);
+  } else {
+    this->publish_text_sensor_if_changed_(this->armed_state_, &this->last_armed_state_, text);
   }
+}
+
+void CrowAlarmPanel::update_status_text(alarm_control_panel::AlarmControlPanelState state) {
+  if (this->armed_state_ == nullptr)
+    return;
+  const auto text = str_lower_case(LOG_STR_ARG(alarm_control_panel::alarm_control_panel_state_to_string(state)));
+  this->publish_text_sensor_if_changed_(this->armed_state_, &this->last_armed_state_, text);
 }
 
 }  // namespace crow_alarm_panel
